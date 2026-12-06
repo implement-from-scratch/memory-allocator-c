@@ -726,7 +726,9 @@ void test_aligned_allocation(void)
     free(ptr);
     ASSERT_TEST(posix_memalign(&ptr, 24, 200) == EINVAL, "Non power of two alignment accepted");
     volatile size_t bad_alignment = 3; /* volatile: clang rejects a constant 3 */
-    ASSERT_TEST(aligned_alloc(bad_alignment, 16) == NULL, "aligned_alloc accepted alignment 3");
+    void *bad = aligned_alloc(bad_alignment, 16);
+    free(bad);
+    ASSERT_TEST(bad == NULL, "aligned_alloc accepted alignment 3");
     ASSERT_TEST(heap_consistency_check(), "Heap inconsistent after aligned allocations");
 
     TEST_PASS();
@@ -741,8 +743,12 @@ void test_usable_size(void)
         ASSERT_TEST(ptr != NULL, "Allocation failed");
         size_t usable = malloc_usable_size(ptr);
         ASSERT_TEST(usable >= size, "Usable size smaller than request");
-        /* Writing the whole usable area must not damage the heap. */
-        memset(ptr, 0xAB, usable);
+        /* The usable area ends where the footer begins. (Writing past the
+         * requested size is not allowed by the C standard, and glibc's
+         * _FORTIFY_SOURCE checks would abort, so check the layout instead.) */
+        ASSERT_TEST(usable == get_block_from_ptr(ptr)->size - FOOTER_SIZE,
+                    "Usable size does not end at the footer");
+        memset(ptr, 0xAB, size);
         free(ptr);
     }
     ASSERT_TEST(malloc_usable_size(NULL) == 0, "Usable size of NULL should be 0");

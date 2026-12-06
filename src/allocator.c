@@ -922,20 +922,19 @@ void print_heap_layout(void)
     pthread_mutex_lock(&heap.heap_mutex);
     for (size_t i = 0; i < heap.arena_count; i++) {
         size_t length = (size_t)(arenas[i].end - arenas[i].start);
-        print_line(
-            line,
-            snprintf(
-                line, sizeof(line), "arena %p (%zu bytes)\n", (void *)arenas[i].start, length));
+        int len =
+            snprintf(line, sizeof(line), "arena %p (%zu bytes)\n", (void *)arenas[i].start, length);
+        print_line(line, len);
         block_t *block = get_next_block((block_t *)arenas[i].start); /* Skip prologue */
         block_t *epilogue = (block_t *)(arenas[i].end - HEADER_SIZE);
         while (block < epilogue) {
-            print_line(line,
-                       snprintf(line,
-                                sizeof(line),
-                                "  block %p size %6zu %s\n",
-                                (void *)block,
-                                block->size,
-                                block->is_free ? "free" : "used"));
+            len = snprintf(line,
+                           sizeof(line),
+                           "  block %p size %6zu %s\n",
+                           (void *)block,
+                           block->size,
+                           block->is_free ? "free" : "used");
+            print_line(line, len);
             block = get_next_block(block);
         }
     }
@@ -948,8 +947,8 @@ void print_free_list(void)
     fflush(stdout);
     pthread_mutex_lock(&heap.heap_mutex);
     for (block_t *block = heap.free_head; block; block = block->next_free) {
-        print_line(line,
-                   snprintf(line, sizeof(line), "free %p size %6zu\n", (void *)block, block->size));
+        int len = snprintf(line, sizeof(line), "free %p size %6zu\n", (void *)block, block->size);
+        print_line(line, len);
     }
     pthread_mutex_unlock(&heap.heap_mutex);
 }

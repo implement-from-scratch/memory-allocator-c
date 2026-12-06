@@ -13,8 +13,12 @@ CC ?= gcc
 CFLAGS ?= -O2
 LDFLAGS ?=
 # _DEFAULT_SOURCE exposes sbrk, MAP_ANONYMOUS, and other POSIX/BSD names
-# that strict -std=c11 hides on glibc.
-ALL_CFLAGS := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I$(INCLUDE_DIR) $(CFLAGS)
+# that strict -std=c11 hides on glibc. -fno-builtin stops the compiler from
+# treating malloc, free, and memset as the C library's: it would otherwise
+# assume things about our malloc (and could turn malloc + memset into a call
+# to calloc, which calls malloc + memset, forever).
+ALL_CFLAGS := -std=c11 -D_DEFAULT_SOURCE -fno-builtin -Wall -Wextra -Werror -I$(INCLUDE_DIR) \
+	$(CFLAGS)
 ALL_LDFLAGS := $(LDFLAGS)
 LIBS := -lpthread
 
@@ -91,11 +95,14 @@ sanitize:
 	$(MAKE) clean
 	$(MAKE) SANITIZE=1 test
 
-# Valgrind does not replace this allocator (it is linked into the test binary),
-# so it reports uninitialized reads and invalid accesses, not heap block errors.
+# By default valgrind replaces any malloc it finds, including ours. The
+# soname-synonyms option keeps our allocator in place, so valgrind checks it
+# for uninitialized reads and invalid accesses (not for leaks or heap misuse,
+# which it can only see in its own malloc).
 valgrind: $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do \
-		valgrind --error-exitcode=1 --track-origins=yes -q ./$$t; \
+		ALLOCATOR_TEST_NO_RLIMIT=1 valgrind --soname-synonyms=somalloc=nouserintercepts \
+			--error-exitcode=1 --track-origins=yes -q ./$$t; \
 	done
 
 coverage:

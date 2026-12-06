@@ -10,6 +10,7 @@ jobs:
   lint:
     name: Format and static analysis
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -22,6 +23,7 @@ jobs:
   test:
     name: Build and test (${{ matrix.cc }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -38,6 +40,7 @@ jobs:
   sanitize:
     name: UBSan
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       CC: clang
     steps:
@@ -48,6 +51,7 @@ jobs:
   valgrind:
     name: Valgrind
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install valgrind

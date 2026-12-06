@@ -272,15 +272,16 @@ void test_block_splitting(void)
     ASSERT_TEST(large_ptr != NULL, "Large block allocation failed");
     free(large_ptr);
 
-    /* Allocate smaller blocks that should split the large free block */
+    /* The freed block is now at the head of the free list, so the small
+     * blocks are split off it one after another, each next to the last. */
     void *small_ptrs[8];
     for (int i = 0; i < 8; i++) {
         small_ptrs[i] = malloc(64);
         ASSERT_TEST(small_ptrs[i] != NULL, "Small block allocation failed");
-
-        /* At least one should reuse part of the large block */
-        if (small_ptrs[i] == large_ptr) {
-            /* Found expected reuse */
+        if (i > 0) {
+            ASSERT_TEST(blocks_are_adjacent(get_block_from_ptr(small_ptrs[i - 1]),
+                                            get_block_from_ptr(small_ptrs[i])),
+                        "Small blocks were not split from one free block");
         }
     }
 
@@ -385,22 +386,24 @@ void test_memory_sourcing_strategy(void)
 {
     TEST_START("memory sourcing strategy");
 
-    /* Small allocation should use sbrk */
+    size_t mmap_before = heap.mmap_count;
+
+    /* Small allocation comes from an arena */
     void *small = malloc(1024);
     ASSERT_TEST(small != NULL, "Small allocation failed");
+    ASSERT_TEST(is_valid_heap_pointer(small), "Small allocation is not in an arena");
 
-    /* Note: Memory region tracking may not be fully implemented yet */
-    /* This test will be enabled when region tracking is complete */
-
-    /* Large allocation should use mmap */
+    /* Large allocation gets its own mapping */
     void *large = malloc(256 * 1024);
     ASSERT_TEST(large != NULL, "Large allocation failed");
-
-    /* Note: Memory region tracking may not be fully implemented yet */
-    /* This test will be enabled when region tracking is complete */
+    ASSERT_TEST(!is_valid_heap_pointer(large), "Large allocation should not be in an arena");
+    ASSERT_TEST(heap.mmap_count == mmap_before + 1, "Large allocation was not mmapped");
+    ASSERT_TEST(malloc_usable_size(large) >= 256 * 1024, "Large usable size too small");
+    fill_pattern(large, 256 * 1024, 0x5A);
 
     free(small);
     free(large);
+    ASSERT_TEST(heap.mmap_count == mmap_before, "Large block was not unmapped");
 
     TEST_PASS();
 }
@@ -410,38 +413,59 @@ void *thread_allocation_test(void *arg)
 {
     thread_test_data_t *data = (thread_test_data_t *)arg;
 
-    data->allocations = malloc(data->iterations * sizeof(void *));
-    if (!data->allocations) {
+    data->allocations = malloc((size_t)data->iterations * sizeof(void *));
+    size_t *sizes = malloc((size_t)data->iterations * sizeof(size_t));
+    if (!data->allocations || !sizes) {
+        free(data->allocations);
+        free(sizes);
         return NULL;
     }
+    /* Each thread has its own seed: rand() shares state between threads. */
+    unsigned int seed = (unsigned int)data->thread_id * 2654435761u;
+    bool ok = true;
 
-    /* Allocation phase */
+    /* Allocation phase: mixed sizes, some of them above MMAP_THRESHOLD */
     for (int i = 0; i < data->iterations; i++) {
-        size_t size = (rand() % 1024) + 1;
+        seed = seed * 1103515245u + 12345u;
+        size_t size = (i % 97 == 0) ? MMAP_THRESHOLD + (seed % 4096) : (seed % 2048) + 1;
         data->allocations[i] = malloc(size);
         if (!data->allocations[i]) {
-            data->allocation_count = i;
-            return NULL;
+            ok = false;
+            break;
         }
-
-        /* Fill with thread-specific pattern */
-        fill_pattern(data->allocations[i], size, data->thread_id);
+        sizes[i] = size;
+        fill_pattern(data->allocations[i], size, (unsigned char)data->thread_id);
         data->allocation_count++;
+
+        /* Free some blocks early so that threads reuse each other's space. */
+        if (i % 3 == 2) {
+            int victim = i - 1;
+            if (!verify_pattern(data->allocations[victim], sizes[victim],
+                                (unsigned char)data->thread_id)) {
+                ok = false;
+            }
+            free(data->allocations[victim]);
+            data->allocations[victim] = NULL;
+        }
     }
 
-    /* Verification phase - skip pattern verification for now */
-    /* Pattern verification can be added later when we have consistent sizing */
+    /* Verification phase: no other thread may have written into our blocks. */
+    for (int i = 0; i < data->allocation_count; i++) {
+        if (data->allocations[i] &&
+            !verify_pattern(data->allocations[i], sizes[i], (unsigned char)data->thread_id)) {
+            ok = false;
+        }
+    }
 
     /* Deallocation phase */
     for (int i = 0; i < data->allocation_count; i++) {
-        if (data->allocations[i]) {
-            free(data->allocations[i]);
-        }
+        free(data->allocations[i]);
     }
 
     free(data->allocations);
-    data->completed = true;
-    return data;
+    free(sizes);
+    data->completed = ok;
+    return ok ? data : NULL;
 }
 
 void test_thread_safety(void)
@@ -455,7 +479,7 @@ void test_thread_safety(void)
     srand(42); /* Set deterministic seed for reproducible tests */
     for (int i = 0; i < THREAD_COUNT; i++) {
         thread_data[i].thread_id = i + 1;
-        thread_data[i].iterations = 100; /* Reduced for initial testing */
+        thread_data[i].iterations = 2000;
         thread_data[i].allocation_count = 0;
         thread_data[i].completed = false;
         thread_data[i].allocations = NULL;
@@ -560,6 +584,13 @@ void test_memory_pressure(void)
 
     struct rlimit old_limit, new_limit;
 
+    /* Valgrind needs address space of its own; do not limit it. */
+    if (getenv("ALLOCATOR_TEST_NO_RLIMIT") != NULL) {
+        printf("(Skipped - ALLOCATOR_TEST_NO_RLIMIT is set) ");
+        TEST_PASS();
+        return;
+    }
+
     /* Get current memory limit */
     getrlimit(RLIMIT_AS, &old_limit);
 
@@ -569,12 +600,15 @@ void test_memory_pressure(void)
 
     if (setrlimit(RLIMIT_AS, &new_limit) == 0) {
         /* Try to allocate beyond limit */
+        errno = 0;
         void *ptr = malloc(200 * 1024 * 1024); /* 200MB */
-        ASSERT_TEST(ptr == NULL, "Should fail under memory pressure");
-        ASSERT_TEST(last_error == ALLOC_ERROR_OUT_OF_MEMORY, "Wrong error code");
-
-        /* Restore original limit */
+        int saved_errno = errno;
+        alloc_error_t saved_error = last_error;
         setrlimit(RLIMIT_AS, &old_limit);
+        free(ptr);
+        ASSERT_TEST(ptr == NULL, "Should fail under memory pressure");
+        ASSERT_TEST(saved_errno == ENOMEM, "errno should be ENOMEM");
+        ASSERT_TEST(saved_error == ALLOC_ERROR_OUT_OF_MEMORY, "Wrong error code");
     } else {
         printf("(Skipped - cannot set memory limit) ");
     }
@@ -599,6 +633,123 @@ void test_extreme_sizes(void)
     TEST_PASS();
 }
 
+/* Coalescing and Reuse Tests */
+void test_coalescing(void)
+{
+    TEST_START("coalescing of neighbours");
+
+    /* Put one free block big enough for everything at the head of the list,
+     * so that the next allocations are carved from it side by side. */
+    void *area = malloc(1024);
+    ASSERT_TEST(area != NULL, "Setup allocation failed");
+    free(area);
+
+    void *a = malloc(100);
+    void *b = malloc(100);
+    void *c = malloc(100);
+    void *guard = malloc(100);
+    ASSERT_TEST(a && b && c && guard, "Allocation failed");
+    ASSERT_TEST(blocks_are_adjacent(get_block_from_ptr(a), get_block_from_ptr(b)) &&
+                    blocks_are_adjacent(get_block_from_ptr(b), get_block_from_ptr(c)),
+                "Blocks were not carved side by side");
+
+    /* Free the outer two, then the middle: all three must become one block. */
+    size_t merged = 3 * get_block_from_ptr(a)->size + 2 * HEADER_SIZE;
+    free(a);
+    free(c);
+    free(b);
+    ASSERT_TEST(get_block_from_ptr(a)->is_free, "Merged block should start at a");
+    ASSERT_TEST(get_block_from_ptr(a)->size == merged, "Neighbours were not merged");
+    ASSERT_TEST(heap_consistency_check(), "Heap inconsistent after coalescing");
+
+    /* A request for the merged size fits exactly where a was. */
+    void *big = malloc(merged - FOOTER_SIZE);
+    ASSERT_TEST(big == a, "Merged block was not reused");
+
+    free(big);
+    free(guard);
+    TEST_PASS();
+}
+
+void test_realloc_in_place(void)
+{
+    TEST_START("realloc grows and shrinks in place");
+
+    void *area = malloc(1024);
+    ASSERT_TEST(area != NULL, "Setup allocation failed");
+    free(area);
+
+    unsigned char *a = malloc(64);
+    void *b = malloc(64);
+    void *guard = malloc(64);
+    ASSERT_TEST(a && b && guard, "Allocation failed");
+    fill_pattern(a, 64, 0x3C);
+
+    /* With b freed, a can grow into the space b occupied. */
+    free(b);
+    unsigned char *grown = realloc(a, 120);
+    ASSERT_TEST(grown == a, "realloc did not grow in place");
+    ASSERT_TEST(verify_pattern(grown, 64, 0x3C), "realloc lost data while growing");
+    ASSERT_TEST(malloc_usable_size(grown) >= 120, "Usable size too small after growing");
+
+    /* Shrinking keeps the pointer and returns the tail to the heap. */
+    unsigned char *shrunk = realloc(grown, 16);
+    ASSERT_TEST(shrunk == a, "realloc did not shrink in place");
+    ASSERT_TEST(verify_pattern(shrunk, 16, 0x3C), "realloc lost data while shrinking");
+    ASSERT_TEST(heap_consistency_check(), "Heap inconsistent after realloc");
+
+    free(shrunk);
+    free(guard);
+    TEST_PASS();
+}
+
+void test_aligned_allocation(void)
+{
+    TEST_START("aligned_alloc and posix_memalign");
+
+    const size_t alignments[] = {16, 32, 64, 256, 4096};
+    const size_t sizes[] = {1, 100, 5000};
+    for (size_t i = 0; i < sizeof(alignments) / sizeof(alignments[0]); i++) {
+        for (size_t j = 0; j < sizeof(sizes) / sizeof(sizes[0]); j++) {
+            void *ptr = aligned_alloc(alignments[i], sizes[j]);
+            ASSERT_TEST(ptr != NULL, "aligned_alloc failed");
+            ASSERT_TEST((uintptr_t)ptr % alignments[i] == 0, "aligned_alloc result misaligned");
+            ASSERT_TEST(malloc_usable_size(ptr) >= sizes[j], "aligned_alloc block too small");
+            fill_pattern(ptr, sizes[j], 0x77);
+            free(ptr);
+        }
+    }
+
+    void *ptr = NULL;
+    ASSERT_TEST(posix_memalign(&ptr, 64, 200) == 0 && ptr != NULL, "posix_memalign failed");
+    ASSERT_TEST((uintptr_t)ptr % 64 == 0, "posix_memalign result misaligned");
+    free(ptr);
+    ASSERT_TEST(posix_memalign(&ptr, 24, 200) == EINVAL, "Non power of two alignment accepted");
+    ASSERT_TEST(aligned_alloc(3, 16) == NULL, "aligned_alloc accepted alignment 3");
+    ASSERT_TEST(heap_consistency_check(), "Heap inconsistent after aligned allocations");
+
+    TEST_PASS();
+}
+
+void test_usable_size(void)
+{
+    TEST_START("malloc_usable_size");
+
+    for (size_t size = 1; size <= 4096; size = size * 3 + 1) {
+        void *ptr = malloc(size);
+        ASSERT_TEST(ptr != NULL, "Allocation failed");
+        size_t usable = malloc_usable_size(ptr);
+        ASSERT_TEST(usable >= size, "Usable size smaller than request");
+        /* Writing the whole usable area must not damage the heap. */
+        memset(ptr, 0xAB, usable);
+        free(ptr);
+    }
+    ASSERT_TEST(malloc_usable_size(NULL) == 0, "Usable size of NULL should be 0");
+    ASSERT_TEST(heap_consistency_check(), "Heap inconsistent after filling usable area");
+
+    TEST_PASS();
+}
+
 /* Utility Functions */
 void print_allocator_stats(void)
 {
@@ -619,36 +770,51 @@ void run_all_tests(void)
     }
     printf("Allocator initialized successfully.\n");
 
+#define RUN(test)                                                        \
+    do {                                                                 \
+        test();                                                          \
+        if (!heap_consistency_check()) {                                 \
+            printf("FAIL: heap inconsistent after %s\n", #test);          \
+            tests_failed++;                                              \
+        }                                                                \
+    } while (0)
+
     /* Basic functionality tests */
-    test_basic_allocation();
-    test_zero_allocation();
-    test_large_allocation();
-    test_alignment_properties();
-    test_calloc_functionality();
-    test_realloc_functionality();
+    RUN(test_basic_allocation);
+    RUN(test_zero_allocation);
+    RUN(test_large_allocation);
+    RUN(test_alignment_properties);
+    RUN(test_calloc_functionality);
+    RUN(test_realloc_functionality);
 
     /* Free list management tests */
-    test_free_list_management();
-    test_block_splitting();
+    RUN(test_free_list_management);
+    RUN(test_block_splitting);
+    RUN(test_coalescing);
+    RUN(test_realloc_in_place);
+
+    /* Standard interface tests */
+    RUN(test_aligned_allocation);
+    RUN(test_usable_size);
 
     /* Error detection tests */
-    test_double_free_detection();
-    test_invalid_pointer_detection();
-    test_corruption_detection();
+    RUN(test_double_free_detection);
+    RUN(test_invalid_pointer_detection);
+    RUN(test_corruption_detection);
 
     /* Memory sourcing tests */
-    test_memory_sourcing_strategy();
+    RUN(test_memory_sourcing_strategy);
 
     /* Thread safety tests */
-    test_thread_safety();
+    RUN(test_thread_safety);
 
     /* Performance tests */
-    test_allocation_performance();
-    test_fragmentation_resistance();
+    RUN(test_allocation_performance);
+    RUN(test_fragmentation_resistance);
 
     /* Stress tests */
-    test_memory_pressure();
-    test_extreme_sizes();
+    RUN(test_memory_pressure);
+    RUN(test_extreme_sizes);
 
     /* Print results */
     printf("\n=== Test Results ===\n");

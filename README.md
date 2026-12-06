@@ -104,16 +104,16 @@ cc -Iinclude program.c build/libmemory-allocator.a -lpthread
 The chapters in `docs/` build the allocator up step by step. Start with [docs/README.md](docs/README.md).
 
 1. [Memory Fundamentals](docs/01_memory_fundamentals.md)
-2. [Block Structure and Alignment](docs/02_block_structure.md)
-3. [Memory Sourcing: sbrk and mmap](docs/03_memory_sourcing.md)
-4. [Basic malloc](docs/04_basic_malloc.md)
-5. [Free with Coalescing](docs/05_coalescing_free.md)
+2. [Block Structure](docs/02_block_structure.md)
+3. [Memory Sourcing](docs/03_memory_sourcing.md)
+4. [malloc](docs/04_basic_malloc.md)
+5. [free and Coalescing](docs/05_coalescing_free.md)
 6. [Allocation Strategies](docs/06_allocation_strategies.md)
 7. [Error Handling and Heap Integrity](docs/07_error_handling.md)
-8. [Standard Compliance: calloc, realloc, aligned_alloc](docs/08_standard_compliance.md)
+8. [The Rest of the Standard Interface](docs/08_standard_compliance.md)
 9. [Thread Safety with a Global Mutex](docs/09_thread_safety_global_mutex.md)
-10. [Thread-Local Caches (design, not implemented)](docs/10_thread_local_optimization.md)
-11. [Performance Analysis](docs/11_performance_analysis.md)
+10. [Beyond One Lock (design, not implemented)](docs/10_thread_local_optimization.md)
+11. [Testing and Measuring](docs/11_performance_analysis.md)
 
 ## Contributing
 

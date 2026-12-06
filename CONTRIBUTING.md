@@ -14,6 +14,7 @@
 - Update `README.md` if there are changes to the build or usage instructions.
 - Add assertions and comments for public APIs.
 - Ensure comments are clear and strictly in simple English (no emojis).
+- Code quoted in `docs/` must match the source: `make docs-check` (run by `make check` and CI) fails when a ```` ```c ```` block is no longer in the code. Mark lines left out with `...`, and mark illustrative code that is not in the repository as ```` ```c example ````.
 
 ## Commit Message Conventions
 - Use present tense ("Add feature" not "Added feature").

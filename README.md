@@ -1,221 +1,123 @@
 # Memory Allocator in C
 
-A production-style, thread-safe memory allocator built from scratch, designed to demonstrate advanced systems programming concepts and memory management techniques.
+A thread-safe replacement for `malloc`, `free`, `calloc`, and `realloc`, built from scratch to show how a general-purpose allocator manages memory. It is an educational implementation, not meant for production use.
 
 ## Architecture Overview
 
-This allocator implements a hybrid memory sourcing strategy that combines the efficiency of `sbrk()` for small allocations with the flexibility of `mmap()` for larger requests. The system uses a sophisticated block management approach with immediate coalescing and First-Fit allocation strategy.
+All code is in `src/allocator.c`; the data structures and public API are in `include/allocator.h`.
 
-**Core Components:**
-- **Memory Sourcing Module**: Handles kernel memory requests via `sbrk()` (<128KB) and `mmap()` (≥128KB)
-- **Block Manager**: Maintains free/used block lists with 16-byte aligned headers
-- **Allocation Engine**: Implements First-Fit search with immediate block splitting
-- **Coalescing Engine**: Performs immediate adjacent block merging on free operations
-- **Thread Safety Layer**: Global mutex protection with optional thread-local caches
-- **Integrity Checker**: Magic number validation and corruption detection
+- **Memory sourcing**: small blocks come from *arenas*, regions grown with `sbrk()` in chunks of at least 64 KiB (`mmap()` on macOS, or when `sbrk()` fails). Requests of 128 KiB (`MMAP_THRESHOLD`) or more get their own `mmap()` and are returned with `munmap()` on free.
+- **Block manager**: every block starts with a 32-byte header and ends with an 8-byte footer (a boundary tag). Every pointer returned is 16-byte aligned.
+- **Allocation**: first-fit search of an explicit, doubly linked free list, splitting off the unused tail of a block.
+- **Coalescing**: `free()` merges a block with its free neighbours on both sides in constant time, using the footer to find the previous block.
+- **Thread safety**: one global mutex. Each public function takes it once; internal helpers assume it is held and never allocate.
+- **Integrity checks**: magic numbers and footers detect double frees, overwritten headers, and pointers that did not come from `malloc`. These abort the program.
+
+Chapter 10 describes thread-local caches as a further optimization. They are not implemented in `src/`.
 
 ## Memory Layout
 
-```
-Heap Memory Organization:
-+------------------+
-| Heap Metadata    |  <- Global heap state, free lists
-| - free_head      |
-| - used_head      |
-| - heap_start     |
-| - heap_end       |
-+------------------+
-| Block Headers    |  <- 16-byte aligned headers
-| [size|flags|magic] |
-| [prev|next ptrs] |
-+------------------+
-| User Data        |  <- Application payload
-| (aligned)        |
-+------------------+
-| Footer/Canary    |  <- Optional integrity checks
-+------------------+
+One arena, as obtained from a single `sbrk` or `mmap` call:
 
-Block Header Layout (16 bytes):
-Offset 0:  size_t size           (8 bytes)
-Offset 8:  uint32_t is_free      (4 bytes)
-Offset 12: uint32_t magic        (4 bytes)
-
-Free Block Extensions:
-Offset 16: block_t* prev_free    (8 bytes)
-Offset 24: block_t* next_free    (8 bytes)
 ```
++----------+----------------+----------------+-----+----------+
+| prologue |    block 1     |    block 2     | ... | epilogue |
+| (used)   |    (used)      |    (free)      |     | (used,   |
+|          |                |                |     |  size 0) |
++----------+----------------+----------------+-----+----------+
+```
+
+The prologue and epilogue are permanently allocated, so a block at either end of the arena never tries to merge with memory outside it. When `sbrk` grows the heap contiguously, the old epilogue becomes the header of a new free block and a new epilogue is written at the new end.
+
+One block (offsets for 64-bit systems):
+
+```
+block_t *                                    user pointer
+|                                            |  (16-byte aligned)
+v                                            v
++------+---------+-------+-----------+-----------+--------------------+--------+
+| size | is_free | magic | prev_free | next_free |     user data      | footer |
+|  8   |    4    |   4   |     8     |     8     |                    |   8    |
++------+---------+-------+-----------+-----------+--------------------+--------+
+0      8         12      16          24          32                   32+size-8
+|<---------------- header: 32 bytes ------------>|<------ size ------------->|
+```
+
+- `size` counts everything after the header, including the footer, and is a multiple of 16. `malloc_usable_size()` returns `size - 8`.
+- The footer repeats `size`. The 8 bytes in front of any header are therefore the previous block's size, which is how `free()` finds the previous block without a back pointer.
+- `prev_free` and `next_free` link free blocks into the free list and are unused while the block is allocated.
+- `magic` is `0xDEADBEEF` for arena blocks and `0xFEEDFACE` for blocks with their own mapping (which have no footer).
 
 ## How it Works
 
-The allocator follows a carefully orchestrated sequence for each operation:
+### Allocation (`malloc`)
+1. Lock the heap mutex.
+2. Compute the block size: room for the request plus the footer, rounded up to 16, at least 32.
+3. If that is 128 KiB or more, `mmap` a dedicated region and return it.
+4. Otherwise take the first free block that is large enough. If there is none, grow the heap.
+5. Mark the block allocated before splitting, split off the unused tail as a new free block, merge that tail with a free neighbour, and put it on the free list.
+6. Unlock and return the address just after the header.
 
-### Allocation Flow (malloc)
-1. **Size Alignment**: Round requested size to 16-byte boundary: `aligned_size = (size + 15) & ~15`
-2. **Memory Source Selection**: Choose `sbrk()` if `aligned_size < 128KB`, otherwise `mmap()`
-3. **Free Block Search**: Traverse free list using First-Fit algorithm
-4. **Block Splitting**: If found block is larger than needed, split into allocated + free portions
-5. **Header Initialization**: Set size, clear free flag, write magic number `0xDEADBEEF`
-6. **List Management**: Remove from free list, add to used list if tracking enabled
+### Deallocation (`free`)
+1. Lock the heap mutex.
+2. Validate the pointer: aligned, inside an arena (or a page-aligned dedicated mapping), correct magic number, not already free, footer intact. Abort on any failure.
+3. Dedicated mappings are returned with `munmap`.
+4. Arena blocks are marked free and merged with free neighbours on both sides: the next block is found from `size`, the previous one from its footer.
+5. The merged block goes to the head of the free list.
 
-### Deallocation Flow (free)
-1. **Pointer Validation**: Verify pointer falls within managed heap boundaries
-2. **Header Integrity**: Check magic number for corruption detection
-3. **Double-Free Detection**: Verify `is_free` flag is not already set
-4. **Immediate Coalescing**: Merge with adjacent free blocks (both directions)
-5. **List Management**: Add coalesced block to free list head
+### Other functions
+- `calloc` checks `nmemb * size` for overflow, then zeroes the memory.
+- `realloc` shrinks in place, grows in place by absorbing a free block that follows, and otherwise allocates, copies, and frees.
+- `aligned_alloc`, `posix_memalign`, `memalign`, `valloc`, and `pvalloc` allocate extra space, place the block at an aligned address, and return the space in front of it to the free list.
+- `heap_consistency_check()` walks every arena and the free list and checks the invariants above. The tests call it after every test.
 
-### Advanced Operations
-- **calloc**: Implements overflow-safe multiplication checking before zero-initialization
-- **realloc**: Attempts in-place expansion before copy-and-free fallback
+## Building and Testing
 
-## Development Setup
+Linux, with a C11 compiler and `make`. CI runs on Ubuntu. The code has a macOS path (arenas come from `mmap`), but it is not tested: on macOS the C library's own allocations do not go through a `malloc` defined in the program, so pointers from functions like `strdup` would reach this `free` and be rejected.
 
-### Prerequisites
-- GCC/Clang compiler with C11 support
-- POSIX-compliant system (Linux/macOS)
-- Make build system
-- Valgrind (for memory leak detection)
-- GDB (for debugging)
-- pthread library for threading support
-
-### Quick Start
 ```bash
-# Clone the repository
-git clone <repo-url>
-cd memory-allocator-c
-
-# Build the project
-make build
-
-# Run comprehensive tests
-make test
-
-# Run with memory analysis
-make valgrind
-
-# Performance benchmarks
-make benchmark
-
-# Format code
-make format
-
-# Static analysis
-make lint
+make build                  # build/libmemory-allocator.a and the shared library
+make test                   # build and run tests/allocator.c
+make test-one T=allocator   # run one test program
+make check                  # format-check, cppcheck, and tests
+make sanitize               # tests under UBSan
+make valgrind               # tests under valgrind (Linux)
+make coverage               # build with --coverage and write .gcov files
+make DEBUG=1 test           # build with -O0 -g3
 ```
 
-## Development Workflow
+Notes:
+- AddressSanitizer and ThreadSanitizer cannot be used: they replace `malloc` and `free`, which is what this project does.
+- `make valgrind` passes `--soname-synonyms=somalloc=nouserintercepts`. Without it, valgrind replaces this allocator with its own and tests nothing.
+- The code is built with `-fno-builtin`, so the compiler does not assume our `malloc` behaves like the C library's (it could otherwise turn `malloc` plus `memset` inside `calloc` into a recursive call to `calloc`).
+- Formatting uses `clang-format` 18.1.8 (`pipx install clang-format==18.1.8`), the version CI pins.
 
-### Before Committing
+To use the allocator in another program, link the static library so that its `malloc` and `free` replace the C library's:
+
 ```bash
-# Run the full verification suite
-make check
+cc -Iinclude program.c build/libmemory-allocator.a -lpthread
 ```
 
-## Testing
+## Documentation
 
-### Test Categories
-```bash
-# Core functionality tests
-make test-unit
+The chapters in `docs/` build the allocator up step by step. Start with [docs/README.md](docs/README.md).
 
-# Multi-threaded stress tests
-make test-threading
+1. [Memory Fundamentals](docs/01_memory_fundamentals.md)
+2. [Block Structure and Alignment](docs/02_block_structure.md)
+3. [Memory Sourcing: sbrk and mmap](docs/03_memory_sourcing.md)
+4. [Basic malloc](docs/04_basic_malloc.md)
+5. [Free with Coalescing](docs/05_coalescing_free.md)
+6. [Allocation Strategies](docs/06_allocation_strategies.md)
+7. [Error Handling and Heap Integrity](docs/07_error_handling.md)
+8. [Standard Compliance: calloc, realloc, aligned_alloc](docs/08_standard_compliance.md)
+9. [Thread Safety with a Global Mutex](docs/09_thread_safety_global_mutex.md)
+10. [Thread-Local Caches (design, not implemented)](docs/10_thread_local_optimization.md)
+11. [Performance Analysis](docs/11_performance_analysis.md)
 
-# Memory integrity verification
-make test-corruption
+## Contributing
 
-# Performance benchmarking
-make test-performance
+See [CONTRIBUTING.md](CONTRIBUTING.md). Run `make check` before opening a pull request.
 
-# Compatibility with standard malloc
-make test-compliance
-```
+## License
 
-### Memory Analysis
-```bash
-# Detect memory leaks
-make valgrind
-
-# Thread safety analysis
-make helgrind
-
-# Cache performance profiling
-make cachegrind
-
-# Generate detailed coverage report
-make coverage
-```
-
-## Continuous Integration
-
-GitHub Actions pipeline includes:
-- **Multi-compiler builds**: GCC 9-12, Clang 10-15
-- **Platform testing**: Ubuntu 20.04/22.04, macOS 11/12
-- **Sanitizer verification**: AddressSanitizer, ThreadSanitizer, UndefinedBehaviorSanitizer
-- **Performance regression detection**: Automated benchmarking against baseline
-- **Security scanning**: Static analysis for common vulnerabilities
-- **Documentation generation**: LaTeX formula rendering and API docs
-
-## Documentation Structure
-
-The implementation follows incremental learning chapters:
-
-- **[Chapter 01](docs/01-memory-fundamentals.md)**: Memory Fundamentals and Architecture Design
-- **[Chapter 02](docs/02-block-structure.md)**: Block Headers and Alignment Mathematics
-- **[Chapter 03](docs/03-memory-sourcing.md)**: Kernel Memory Acquisition (sbrk vs mmap)
-- **[Chapter 04](docs/04-basic-malloc.md)**: Basic malloc Implementation
-- **[Chapter 05](docs/05-coalescing-free.md)**: Advanced Free with Coalescing
-- **[Chapter 06](docs/06-allocation-strategies.md)**: First-Fit vs Best-Fit Analysis
-- **[Chapter 07](docs/07-error-handling.md)**: Heap Integrity and Corruption Detection
-- **[Chapter 08](docs/08-standard-compliance.md)**: calloc and realloc Implementation
-- **[Chapter 09](docs/09-thread-safety.md)**: Thread Safety with Global Mutex
-- **[Chapter 10](docs/10-thread-local-optimization.md)**: Thread-Local Caches for Performance
-- **[Chapter 11](docs/11-performance-analysis.md)**: Benchmarking and Production Readiness
-
-## Troubleshooting
-
-### Common Issues
-
-**Compilation fails with "undefined reference to pthread"**
-```bash
-# Install pthread development libraries
-sudo apt-get install libc6-dev
-# Ensure linking with -lpthread flag
-make clean && make build
-```
-
-**Segmentation fault during tests**
-```bash
-# Run with debug symbols and core dump analysis
-make build DEBUG=1
-gdb ./build/test_allocator core
-```
-
-**Performance degradation detected**
-```bash
-# Profile with detailed memory access patterns
-make profile
-# Check for excessive fragmentation
-./build/allocator_analyzer --fragmentation-report
-```
-
-**Thread safety violations**
-```bash
-# Run comprehensive thread analysis
-make helgrind
-# Enable detailed thread debugging
-export ALLOCATOR_DEBUG_THREADS=1
-```
-
-### Performance Characteristics
-
-| Operation | Time Complexity | Space Overhead | Thread Safety |
-|-----------|----------------|----------------|---------------|
-| malloc()  | O(n) worst-case | 16 bytes/block | Mutex protected |
-| free()    | O(1) amortized  | 0 bytes        | Mutex protected |
-| calloc()  | O(n) + memset   | 16 bytes/block | Mutex protected |
-| realloc() | O(n) worst-case | 16 bytes/block | Mutex protected |
-
-**Memory Efficiency**: Typical overhead of 16 bytes per allocation with immediate coalescing maintaining <5% fragmentation under normal workloads.
-
-**Thread Performance**: Global mutex contention becomes bottleneck beyond 8 concurrent threads, resolved via thread-local caches in Chapter 10.
+MIT. See [LICENSE](LICENSE).

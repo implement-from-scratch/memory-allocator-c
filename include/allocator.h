@@ -9,49 +9,56 @@
 /*
  * Memory Allocator - Core Header
  *
- * A production-style, thread-safe memory allocator implementing:
- * - Hybrid memory sourcing (sbrk < 128KB, mmap >= 128KB)
- * - 16-byte alignment for all allocations
- * - First-fit allocation with immediate coalescing
- * - Comprehensive error detection and heap integrity checking
- * - Thread safety via global mutex with thread-local cache optimization
+ * An educational, thread-safe replacement for malloc and free:
+ * - Small blocks come from arenas grown with sbrk (mmap on macOS, or when
+ *   sbrk fails). Requests of MMAP_THRESHOLD bytes or more get their own mmap.
+ * - Every pointer returned is aligned to 16 bytes.
+ * - First-fit search of an explicit, doubly linked free list.
+ * - Boundary tags (a footer at the end of each block) let free() merge a
+ *   block with both of its neighbours in constant time.
+ * - Magic numbers and footers detect double frees and overwritten headers.
+ * - One global mutex protects all heap state.
  */
 
 /* Configuration Constants */
 #define ALIGNMENT 16
-#define MAGIC_NUMBER 0xDEADBEEF
-#define MMAP_THRESHOLD ((size_t)(128 * 1024)) /* 128KB threshold for mmap vs sbrk */
-#define MIN_ALLOC_SIZE (sizeof(void *) * 2)   /* Minimum allocation size */
-#define MAX_THREAD_CACHE_SIZE (64 * 1024)     /* Thread-local cache limit */
+#define MAGIC_NUMBER 0xDEADBEEF                /* Header of a block inside an arena */
+#define MMAP_MAGIC 0xFEEDFACE                  /* Header of a block with its own mapping */
+#define MMAP_THRESHOLD ((size_t)(128 * 1024))  /* 128KB threshold for mmap vs arena */
+#define MIN_ALLOC_SIZE (sizeof(void *) * 2)    /* Minimum usable size of a block */
+#define ARENA_CHUNK_SIZE ((size_t)(64 * 1024)) /* Smallest amount to grow an arena by */
 
 /* Alignment Macros */
-#define ALIGN_SIZE(size) (((size) + ALIGNMENT - 1) & ~(ALIGNMENT - 1))
+#define ALIGN_SIZE(size) (((size) + ALIGNMENT - 1) & ~((size_t)ALIGNMENT - 1))
 #define IS_ALIGNED(ptr) (((uintptr_t)(ptr) % ALIGNMENT) == 0)
 
-/* Block Header Structure
+/* Block Header Structure (32 bytes on 64-bit systems)
  *
- * Layout for allocated blocks (16 bytes):
- * +--------+--------+--------+--------+
- * |     size (8 bytes)      | is_free|
- * +--------+--------+--------+--------+
- * |  magic (4 bytes) |     unused     |
- * +--------+--------+--------+--------+
+ *   block_t *                      user pointer
+ *   |                              |
+ *   v                              v
+ *   +------+---------+-------+-----+-----+------------------------+--------+
+ *   | size | is_free | magic | prev_free | next_free | user data  | footer |
+ *   |  8   |    4    |   4   |     8     |     8     |            |   8    |
+ *   +------+---------+-------+-----+-----+------------------------+--------+
+ *   |<------------- HEADER_SIZE -------------------->|<------- size ------>|
  *
- * Layout for free blocks (32 bytes):
- * +--------+--------+--------+--------+
- * |     size (8 bytes)      | is_free|
- * +--------+--------+--------+--------+
- * |  magic (4 bytes) |     unused     |
- * +--------+--------+--------+--------+
- * |      prev_free (8 bytes)          |
- * +--------+--------+--------+--------+
- * |      next_free (8 bytes)          |
- * +--------+--------+--------+--------+
+ * size is the number of bytes after the header, including the footer, and is
+ * always a multiple of ALIGNMENT. The footer holds a copy of size, so the
+ * block before any header can be found by reading the 8 bytes in front of it.
+ * The footer is outside the area given to the user, so it stays valid while
+ * the block is allocated: malloc_usable_size() is size - FOOTER_SIZE.
+ *
+ * prev_free and next_free link the block into the free list. They are only
+ * meaningful while is_free == 1.
+ *
+ * Blocks larger than MMAP_THRESHOLD live in their own mapping. Their header
+ * has magic == MMAP_MAGIC, no footer, and size is the usable size.
  */
 typedef struct block {
-    size_t size;      /* Size of user data area (excluding header) */
+    size_t size;      /* Bytes after the header, including the footer */
     uint32_t is_free; /* 0 = allocated, 1 = free */
-    uint32_t magic;   /* Magic number for corruption detection */
+    uint32_t magic;   /* MAGIC_NUMBER or MMAP_MAGIC */
 
     /* Free list pointers - only valid when is_free == 1 */
     struct block *prev_free;
@@ -60,31 +67,18 @@ typedef struct block {
 
 /* Heap Management Structure */
 typedef struct heap_info {
-    void *heap_start;    /* Start of heap region */
-    void *heap_end;      /* End of heap region */
-    void *program_break; /* Current program break (sbrk) */
+    void *heap_start; /* Start of the first arena */
+    void *heap_end;   /* End of the most recently grown arena */
 
     block_t *free_head;      /* Head of free block list */
-    size_t total_allocated;  /* Total bytes allocated */
-    size_t total_free;       /* Total bytes free */
-    size_t allocation_count; /* Number of active allocations */
+    size_t total_allocated;  /* Usable bytes in allocated blocks */
+    size_t total_free;       /* Usable bytes in free blocks */
+    size_t allocation_count; /* Number of live allocations */
+    size_t mmap_count;       /* Live allocations that have their own mapping */
+    size_t arena_count;      /* Number of separate arenas */
 
-    pthread_mutex_t heap_mutex; /* Global heap protection */
+    pthread_mutex_t heap_mutex; /* Protects everything in this structure */
 } heap_info_t;
-
-/* Thread-Local Cache Entry */
-typedef struct cache_entry {
-    void *ptr;
-    size_t size;
-    struct cache_entry *next;
-} cache_entry_t;
-
-/* Thread-Local Cache Structure */
-typedef struct thread_cache {
-    cache_entry_t *free_lists[8]; /* Size classes: 16, 32, 64, 128, 256, 512, 1024 */
-    size_t cache_size;            /* Total cached memory */
-    bool enabled;                 /* Cache enabled for this thread */
-} thread_cache_t;
 
 /* Error Codes */
 typedef enum {
@@ -107,38 +101,39 @@ typedef enum {
     BLOCK_OUT_OF_BOUNDS
 } block_status_t;
 
-/* Function Declarations */
+/* Utility Macros */
+#define HEADER_SIZE sizeof(block_t)
+#define FOOTER_SIZE sizeof(size_t)
+/* Smallest size field a block can have: room for MIN_ALLOC_SIZE plus a footer */
+#define MIN_BLOCK_PAYLOAD ALIGN_SIZE(MIN_ALLOC_SIZE + FOOTER_SIZE)
+#define MIN_BLOCK_SIZE (HEADER_SIZE + MIN_BLOCK_PAYLOAD)
 
-/* Standard Allocator Interface */
+/* Standard Allocator Interface (thread safe) */
 void *malloc(size_t size);
 void *calloc(size_t nmemb, size_t size);
 void *realloc(void *ptr, size_t size);
 void free(void *ptr);
 
-/* Extended Interface */
+/* Aligned allocation and introspection (thread safe) */
 void *aligned_alloc(size_t alignment, size_t size);
+int posix_memalign(void **memptr, size_t alignment, size_t size);
+void *memalign(size_t alignment, size_t size);
+void *valloc(size_t size);
+void *pvalloc(size_t size);
 size_t malloc_usable_size(void *ptr);
 
-/* Allocator Management */
+/* Lifecycle and statistics (thread safe) */
 int allocator_init(void);
 void allocator_cleanup(void);
 void allocator_stats(void);
 
-/* Memory Sourcing */
-void *acquire_memory_sbrk(size_t size);
-void *acquire_memory_mmap(size_t size);
-int release_memory_mmap(void *ptr, size_t size);
-
-/* Block Management */
-block_t *create_block(void *memory, size_t size);
-void initialize_allocated_block(block_t *block, size_t size);
-void initialize_free_block(block_t *block, size_t size);
-block_status_t verify_block_integrity(block_t *block);
-
-/* Address Conversion */
+/* Address Conversion
+ * The header sits just before the user pointer. The arithmetic goes through
+ * uintptr_t because, to the compiler, the header is outside the object that
+ * malloc returned, and pointer arithmetic would look out of bounds. */
 static inline block_t *get_block_from_ptr(void *ptr)
 {
-    return ptr ? (block_t *)((char *)ptr - sizeof(block_t)) : NULL;
+    return ptr ? (block_t *)((uintptr_t)ptr - sizeof(block_t)) : NULL;
 }
 
 static inline void *get_ptr_from_block(block_t *block)
@@ -146,75 +141,38 @@ static inline void *get_ptr_from_block(block_t *block)
     return block ? (void *)((char *)block + sizeof(block_t)) : NULL;
 }
 
-/* Block Navigation */
+/*
+ * Building blocks of the allocator. They are exported so that the chapters
+ * and tests can call them directly, but they are NOT thread safe: the caller
+ * must hold heap.heap_mutex.
+ */
+block_status_t verify_block_integrity(block_t *block);
 block_t *get_next_block(block_t *block);
 block_t *get_prev_block(block_t *block);
 bool blocks_are_adjacent(const block_t *first, const block_t *second);
-
-/* Free List Management */
 void add_to_free_list(block_t *block);
 void remove_from_free_list(block_t *block);
 block_t *find_free_block(size_t size);
-
-/* Block Operations */
+bool can_split_block(const block_t *block, size_t needed_size);
 block_t *split_block(block_t *block, size_t size);
 block_t *coalesce_blocks(block_t *block);
-bool can_split_block(const block_t *block, size_t needed_size);
 
-/* Thread-Local Cache */
-extern __thread thread_cache_t *thread_cache;
-int init_thread_cache(void);
-void cleanup_thread_cache(void);
-void *cache_alloc(size_t size);
-void cache_free(void *ptr, size_t size);
-
-/* Debugging and Validation */
+/* Debugging and Validation (thread safe) */
 bool is_valid_heap_pointer(const void *ptr);
-void heap_consistency_check(void);
+bool heap_consistency_check(void);
 void print_heap_layout(void);
 void print_free_list(void);
 
 /* Error Handling */
-extern alloc_error_t last_error;
+extern alloc_error_t last_error; /* Last error seen by any thread */
 const char *get_error_string(alloc_error_t error);
+/* Called before abort() when free() or realloc() detects heap corruption.
+ * The heap lock is held during the call, so the handler must not allocate. */
 void set_error_handler(void (*handler)(alloc_error_t, const char *));
 
 /* Performance Optimization Hints */
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
-#define FORCE_INLINE __attribute__((always_inline)) inline
-
-/* Utility Macros */
-#define HEADER_SIZE sizeof(block_t)
-#define MIN_BLOCK_SIZE (HEADER_SIZE + MIN_ALLOC_SIZE)
-
-/* Size Class Helpers for Thread Cache */
-// cppcheck-suppress unusedFunction
-static inline int get_size_class(size_t size)
-{
-    if (size <= 16)
-        return 0;
-    if (size <= 32)
-        return 1;
-    if (size <= 64)
-        return 2;
-    if (size <= 128)
-        return 3;
-    if (size <= 256)
-        return 4;
-    if (size <= 512)
-        return 5;
-    if (size <= 1024)
-        return 6;
-    return 7; /* Too large for cache */
-}
-
-// cppcheck-suppress unusedFunction
-static inline size_t get_class_size(int class)
-{
-    static const size_t sizes[] = {16, 32, 64, 128, 256, 512, 1024};
-    return (class >= 0 && class < 7) ? sizes[class] : 0;
-}
 
 /* Global State */
 extern heap_info_t heap;

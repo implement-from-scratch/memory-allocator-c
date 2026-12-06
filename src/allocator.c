@@ -1,679 +1,962 @@
 /*
  * Memory Allocator - Core Implementation
  *
- * A production-style, thread-safe memory allocator implementing:
- * - Hybrid memory sourcing (sbrk < 128KB, mmap >= 128KB)
- * - 16-byte alignment for all allocations
- * - First-fit allocation with immediate coalescing
- * - Comprehensive error detection and heap integrity checking
- * - Thread safety via global mutex with thread-local cache optimization
+ * Layout of one arena (memory obtained with a single sbrk or mmap call):
+ *
+ *   +----------+---------+---------+-----+---------+----------+
+ *   | prologue | block 1 | block 2 | ... | block n | epilogue |
+ *   +----------+---------+---------+-----+---------+----------+
+ *
+ * The prologue is a permanently allocated block with the smallest possible
+ * payload, and the epilogue is a permanently allocated header with size 0.
+ * They guarantee that every real block has an allocated neighbour on each
+ * side at worst, so coalescing never walks outside the arena.
+ *
+ * When an arena is grown with sbrk and the new memory directly follows it,
+ * the old epilogue becomes the header of a new free block, a new epilogue is
+ * written at the new end, and the new block is merged with the last block.
+ *
+ * Locking: every public function takes heap.heap_mutex exactly once and then
+ * calls *_unsafe helpers that assume the lock is held. Nothing in this file
+ * calls malloc, printf, or any other function that might allocate while the
+ * lock is held, because that would re-enter malloc and deadlock.
  */
 
 #include "allocator.h"
 
-#include <assert.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/resource.h>
-#include <time.h>
 #include <unistd.h>
 
-/* Declare sbrk() for systems where it might not be declared */
-/* stdint.h is already included via allocator.h */
-#if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200112L
-    #ifdef __APPLE__
-/* macOS uses int, not intptr_t */
-extern void *sbrk(int increment);
-    #else
-extern void *sbrk(intptr_t increment);
-    #endif
+/* sbrk is deprecated on macOS; arenas there always come from mmap. */
+#ifdef __APPLE__
+    #define USE_SBRK 0
+#else
+    #define USE_SBRK 1
 #endif
 
-/* Suppress deprecation warnings for sbrk on macOS */
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#define MAX_ARENAS 1024
+#define PROLOGUE_PAYLOAD ((size_t)ALIGNMENT) /* Just enough room for a footer */
+
+typedef struct {
+    char *start;
+    char *end;
+    bool from_sbrk;
+} arena_t;
 
 /* Global State */
-heap_info_t heap = {0};
+heap_info_t heap = {.heap_mutex = PTHREAD_MUTEX_INITIALIZER};
 bool allocator_initialized = false;
 alloc_error_t last_error = ALLOC_SUCCESS;
-__thread thread_cache_t *thread_cache = NULL;
 
-/* Memory region tracking */
-typedef struct memory_region {
-    void *start;
-    size_t size;
-    bool is_mmap;
-    struct memory_region *next;
-} memory_region_t;
+static arena_t arenas[MAX_ARENAS];
+static void (*error_handler)(alloc_error_t, const char *) = NULL;
+static int atfork_registered = 0;
 
-static memory_region_t *memory_regions = NULL;
-static pthread_mutex_t region_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* -------------------------------------------------------------------------
+ * Small helpers
+ * ---------------------------------------------------------------------- */
 
-/* Memory sourcing pool for sbrk optimization */
-static void *heap_extension_pool = NULL;
-static size_t pool_remaining = 0;
-static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-/* Memory statistics */
-typedef struct {
-    int sbrk_failures;
-    int mmap_failures;
-    time_t last_failure_time;
-    bool emergency_mode;
-} memory_stats_t;
-
-static memory_stats_t mem_stats = {0};
-
-/* Function prototypes for internal functions */
-static void register_memory_region(void *start, size_t size, bool is_mmap);
-static memory_region_t *find_memory_region(const void *ptr);
-static void unregister_memory_region(const void *start);
-static bool should_use_mmap_for_small_allocation(size_t size);
-static void handle_memory_acquisition_failure(void);
-static void trigger_emergency_cleanup(void);
-static bool validate_free_request(const block_t *block, const void *ptr);
-
-/* Allocator Initialization */
-int allocator_init(void)
+static size_t page_size(void)
 {
-    if (allocator_initialized) {
+    static size_t cached = 0;
+    if (cached == 0) {
+        long value = sysconf(_SC_PAGESIZE);
+        cached = (value > 0) ? (size_t)value : 4096;
+    }
+    return cached;
+}
+
+/*
+ * Converts a user request into a block size field: room for the request and
+ * the footer, rounded up to ALIGNMENT. Returns 0 if the request is too large
+ * to represent.
+ */
+static size_t payload_for_request(size_t size)
+{
+    if (size > SIZE_MAX - HEADER_SIZE - FOOTER_SIZE - 2 * ALIGNMENT - page_size()) {
         return 0;
     }
-
-    /* Initialize heap structure */
-    memset(&heap, 0, sizeof(heap_info_t));
-
-    /* Initialize heap mutex */
-    if (pthread_mutex_init(&heap.heap_mutex, NULL) != 0) {
-        return -1;
-    }
-
-    /* Get initial program break */
-    heap.program_break = sbrk(0);
-    /* NOLINTNEXTLINE(performance-no-int-to-ptr) - sbrk returns (void *)-1 on error */
-    if (heap.program_break == (void *)(intptr_t)-1) {
-        pthread_mutex_destroy(&heap.heap_mutex);
-        return -1;
-    }
-
-    heap.heap_start = heap.program_break;
-    heap.heap_end = heap.program_break;
-
-    allocator_initialized = true;
-    return 0;
+    size_t payload = ALIGN_SIZE(size + FOOTER_SIZE);
+    return payload < MIN_BLOCK_PAYLOAD ? MIN_BLOCK_PAYLOAD : payload;
 }
 
-/* Block Management Functions */
-void initialize_allocated_block(block_t *block, size_t size)
+static void set_footer(block_t *block)
 {
-    block->size = size;
-    block->is_free = 0;
-    block->magic = MAGIC_NUMBER;
-
-    /* Free list pointers are undefined in allocated blocks */
-    /* They may be overwritten by user data */
+    size_t *footer = (size_t *)((char *)block + HEADER_SIZE + block->size - FOOTER_SIZE);
+    *footer = block->size;
 }
 
-void initialize_free_block(block_t *block, size_t size)
+static size_t get_footer(const block_t *block)
+{
+    const size_t *footer =
+        (const size_t *)((const char *)block + HEADER_SIZE + block->size - FOOTER_SIZE);
+    return *footer;
+}
+
+static void write_header(block_t *block, size_t size, uint32_t is_free)
 {
     block->size = size;
-    block->is_free = 1;
+    block->is_free = is_free;
     block->magic = MAGIC_NUMBER;
-
-    /* Initialize free list pointers to NULL */
-    /* They will be set by list management functions */
     block->prev_free = NULL;
     block->next_free = NULL;
 }
+
+static const arena_t *find_arena(const void *ptr)
+{
+    for (size_t i = 0; i < heap.arena_count; i++) {
+        if ((const char *)ptr >= arenas[i].start && (const char *)ptr < arenas[i].end) {
+            return &arenas[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Reports a fatal heap error and aborts. Uses only snprintf on a stack buffer
+ * and write(2), so it does not allocate.
+ */
+static void fatal_error(alloc_error_t error, const char *what, const void *ptr)
+{
+    last_error = error;
+    char message[160];
+    int len = snprintf(message, sizeof(message), "allocator: %s at %p\n", what, ptr);
+    if (error_handler) {
+        error_handler(error, message);
+    }
+    if (len > 0) {
+        size_t to_write = (size_t)len < sizeof(message) ? (size_t)len : sizeof(message) - 1;
+        ssize_t written = write(STDERR_FILENO, message, to_write);
+        (void)written;
+    }
+    abort();
+}
+
+/* Make fork() safe: the child must not inherit a lock held by another thread. */
+static void atfork_prepare(void)
+{
+    pthread_mutex_lock(&heap.heap_mutex);
+}
+
+static void atfork_release(void)
+{
+    pthread_mutex_unlock(&heap.heap_mutex);
+}
+
+static void register_atfork_once(void)
+{
+    /* pthread_atfork may itself call malloc, so mark the work done first. */
+    if (__atomic_exchange_n(&atfork_registered, 1, __ATOMIC_ACQ_REL) == 0) {
+        pthread_atfork(atfork_prepare, atfork_release, atfork_release);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Block checks and navigation (caller holds the lock)
+ * ---------------------------------------------------------------------- */
 
 block_status_t verify_block_integrity(block_t *block)
 {
     if (!block) {
         return BLOCK_OUT_OF_BOUNDS;
     }
-
-    /* Check alignment */
     if (!IS_ALIGNED(block)) {
         return BLOCK_MISALIGNED;
     }
-
-    /* Check magic number */
-    if (block->magic != MAGIC_NUMBER) {
+    if (block->magic != MAGIC_NUMBER && block->magic != MMAP_MAGIC) {
         return BLOCK_CORRUPT_MAGIC;
     }
-
-    /* Check size alignment */
     if (block->size % ALIGNMENT != 0) {
         return BLOCK_INVALID_SIZE;
     }
-
-    /* Check free flag validity */
     if (block->is_free != 0 && block->is_free != 1) {
         return BLOCK_INVALID_FREE_STATE;
     }
-
     return BLOCK_VALID;
 }
 
-/* Block Navigation */
 block_t *get_next_block(block_t *block)
 {
-    if (!block)
+    if (!block) {
         return NULL;
-
-    /* Next block starts after current block's header and data */
-    char *next_addr = (char *)block + HEADER_SIZE + block->size;
-    return (block_t *)next_addr;
+    }
+    return (block_t *)((char *)block + HEADER_SIZE + block->size);
 }
 
-// cppcheck-suppress unusedFunction
+block_t *get_prev_block(block_t *block)
+{
+    if (!block) {
+        return NULL;
+    }
+    const arena_t *arena = find_arena(block);
+    if (!arena || (char *)block <= arena->start) {
+        return NULL; /* The prologue has no predecessor */
+    }
+    /* The previous block's footer sits immediately before our header. */
+    size_t prev_size = *(size_t *)((char *)block - FOOTER_SIZE);
+    char *prev_addr = (char *)block - HEADER_SIZE - prev_size;
+    if (prev_addr < arena->start) {
+        return NULL;
+    }
+    block_t *prev = (block_t *)prev_addr;
+    if (verify_block_integrity(prev) != BLOCK_VALID || prev->size != prev_size) {
+        return NULL;
+    }
+    return prev;
+}
+
 bool blocks_are_adjacent(const block_t *first, const block_t *second)
 {
-    if (!first || !second)
+    if (!first || !second) {
         return false;
-
-    const block_t *expected_next = get_next_block((block_t *)first);
-    return expected_next == second;
+    }
+    return (const char *)first + HEADER_SIZE + first->size == (const char *)second;
 }
 
-/* Free List Management */
+/* -------------------------------------------------------------------------
+ * Free list (caller holds the lock)
+ * ---------------------------------------------------------------------- */
+
 void add_to_free_list(block_t *block)
 {
-    if (!block || !block->is_free)
+    if (!block || !block->is_free) {
         return;
-
-    pthread_mutex_lock(&heap.heap_mutex);
-
-    /* Add to head of free list */
+    }
+    /* LIFO: insert at the head */
     block->prev_free = NULL;
     block->next_free = heap.free_head;
-
     if (heap.free_head) {
         heap.free_head->prev_free = block;
     }
-
     heap.free_head = block;
-    heap.total_free += block->size;
-
-    pthread_mutex_unlock(&heap.heap_mutex);
+    heap.total_free += block->size - FOOTER_SIZE;
 }
 
 void remove_from_free_list(block_t *block)
 {
-    if (!block || !block->is_free)
+    if (!block || !block->is_free) {
         return;
-
-    pthread_mutex_lock(&heap.heap_mutex);
-
-    /* Update previous block's next pointer */
+    }
     if (block->prev_free) {
         block->prev_free->next_free = block->next_free;
     } else {
-        /* This was the head */
         heap.free_head = block->next_free;
     }
-
-    /* Update next block's previous pointer */
     if (block->next_free) {
         block->next_free->prev_free = block->prev_free;
     }
-
-    heap.total_free -= block->size;
-
-    /* Clear pointers */
+    heap.total_free -= block->size - FOOTER_SIZE;
     block->prev_free = NULL;
     block->next_free = NULL;
-
-    pthread_mutex_unlock(&heap.heap_mutex);
 }
 
 block_t *find_free_block(size_t size)
 {
-    pthread_mutex_lock(&heap.heap_mutex);
-
-    /* First-fit search through free list */
-    block_t *current = heap.free_head;
-    while (current) {
+    /* First fit: take the first block that is large enough. */
+    for (block_t *current = heap.free_head; current; current = current->next_free) {
         if (current->size >= size) {
-            pthread_mutex_unlock(&heap.heap_mutex);
             return current;
         }
-        current = current->next_free;
     }
-
-    pthread_mutex_unlock(&heap.heap_mutex);
     return NULL;
 }
 
-/* Block Splitting */
+/* -------------------------------------------------------------------------
+ * Splitting and coalescing (caller holds the lock)
+ * ---------------------------------------------------------------------- */
+
 bool can_split_block(const block_t *block, size_t needed_size)
 {
-    if (!block)
+    if (!block || block->size < needed_size) {
         return false;
-
-    size_t total_size = block->size;
-    size_t remaining_size = total_size - needed_size;
-
-    /* Remaining space must accommodate header + minimum allocation */
-    return remaining_size >= (HEADER_SIZE + MIN_ALLOC_SIZE);
+    }
+    /* The remainder must hold a header and the smallest possible payload. */
+    return block->size - needed_size >= MIN_BLOCK_SIZE;
 }
 
+/*
+ * Shrinks block to size bytes and turns the rest into a new free block,
+ * which is returned. The new block is not on the free list yet. Returns NULL
+ * if the remainder would be too small to be a block.
+ */
 block_t *split_block(block_t *block, size_t size)
 {
-    if (!block || !can_split_block(block, size)) {
+    if (!can_split_block(block, size)) {
         return NULL;
     }
+    block_t *rest = (block_t *)((char *)block + HEADER_SIZE + size);
+    write_header(rest, block->size - size - HEADER_SIZE, 1);
+    set_footer(rest);
 
-    /* Calculate new block position */
-    char *new_block_addr = (char *)block + HEADER_SIZE + size;
-    block_t *new_block = (block_t *)new_block_addr;
-
-    /* Initialize new block with remaining space */
-    size_t remaining_size = block->size - size;
-    initialize_free_block(new_block, remaining_size - HEADER_SIZE);
-
-    /* Update original block size */
     block->size = size;
-
-    return new_block;
+    set_footer(block);
+    return rest;
 }
 
-/* Memory Region Tracking */
-static void register_memory_region(void *start, size_t size, bool is_mmap)
+/*
+ * Merges a free block that is NOT on the free list with any free neighbours,
+ * which are removed from the free list. Returns the merged block, which is
+ * also not on the free list.
+ */
+block_t *coalesce_blocks(block_t *block)
 {
-    memory_region_t *region = malloc(sizeof(memory_region_t));
-    if (!region)
-        return; /* Best effort tracking */
-
-    region->start = start;
-    region->size = size;
-    region->is_mmap = is_mmap;
-
-    pthread_mutex_lock(&region_mutex);
-    region->next = memory_regions;
-    memory_regions = region;
-    pthread_mutex_unlock(&region_mutex);
-}
-
-static memory_region_t *find_memory_region(const void *ptr)
-{
-    pthread_mutex_lock(&region_mutex);
-
-    memory_region_t *current = memory_regions;
-    while (current) {
-        char *start = (char *)current->start;
-        char *end = start + current->size;
-
-        if (ptr >= current->start && ptr < (void *)end) {
-            pthread_mutex_unlock(&region_mutex);
-            return current;
-        }
-        current = current->next;
+    block_t *next = get_next_block(block);
+    if (next->is_free && next->magic == MAGIC_NUMBER) {
+        remove_from_free_list(next);
+        block->size += HEADER_SIZE + next->size;
+        set_footer(block);
+        memset(next, 0xDD, HEADER_SIZE); /* Poison the dead header */
     }
 
-    pthread_mutex_unlock(&region_mutex);
-    return NULL;
+    block_t *prev = get_prev_block(block);
+    if (prev && prev->is_free) {
+        remove_from_free_list(prev);
+        prev->size += HEADER_SIZE + block->size;
+        set_footer(prev);
+        memset(block, 0xDD, HEADER_SIZE);
+        block = prev;
+    }
+    return block;
 }
 
-static void unregister_memory_region(const void *start)
+/* Marks a free (unlisted) block as allocated, splitting off any excess. */
+static void *place_block_unsafe(block_t *block, size_t payload)
 {
-    pthread_mutex_lock(&region_mutex);
-
-    memory_region_t **current = &memory_regions;
-    while (*current) {
-        if ((*current)->start == start) {
-            memory_region_t *to_remove = *current;
-            *current = (*current)->next;
-            free(to_remove);
-            break;
-        }
-        current = &(*current)->next;
+    /* Mark it allocated first, or the remainder would merge straight back. */
+    block->is_free = 0;
+    block->magic = MAGIC_NUMBER;
+    block_t *rest = split_block(block, payload);
+    if (rest) {
+        rest = coalesce_blocks(rest);
+        add_to_free_list(rest);
     }
+    set_footer(block);
 
-    pthread_mutex_unlock(&region_mutex);
+    heap.total_allocated += block->size - FOOTER_SIZE;
+    heap.allocation_count++;
+    return get_ptr_from_block(block);
 }
 
-/* Memory Sourcing Implementation */
-void *acquire_memory_sbrk(size_t size)
+/* -------------------------------------------------------------------------
+ * Getting memory from the operating system (caller holds the lock)
+ * ---------------------------------------------------------------------- */
+
+static void *map_memory(size_t length)
 {
-    size_t aligned_size = ALIGN_SIZE(size);
+    void *ptr = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return ptr == MAP_FAILED ? NULL : ptr;
+}
 
-    pthread_mutex_lock(&pool_mutex);
-
-    /* Try to satisfy request from existing pool */
-    if (heap_extension_pool && pool_remaining >= aligned_size) {
-        void *result = heap_extension_pool;
-        heap_extension_pool = (char *)heap_extension_pool + aligned_size;
-        pool_remaining -= aligned_size;
-        pthread_mutex_unlock(&pool_mutex);
-        return result;
+/*
+ * Extends the program break by length bytes, keeping the start aligned.
+ * Returns NULL if sbrk is unavailable or fails.
+ */
+static char *sbrk_memory(size_t length)
+{
+#if USE_SBRK
+    if (length > (size_t)INTPTR_MAX - ALIGNMENT) {
+        return NULL;
     }
-
-    /* Pool exhausted - extend heap */
-    size_t extension_size = (aligned_size > 65536) ? aligned_size : 65536; /* 64KB chunks */
-
-/* NOLINTNEXTLINE(bugprone-narrowing-conversions) - sbrk requires int/intptr_t */
-#ifdef __APPLE__
-    void *new_memory = sbrk((int)extension_size);
+    char *current = sbrk(0);
+    if (current == (char *)-1) {
+        return NULL;
+    }
+    size_t pad = (ALIGNMENT - ((uintptr_t)current % ALIGNMENT)) % ALIGNMENT;
+    char *result = sbrk((intptr_t)(length + pad));
+    if (result == (char *)-1) {
+        return NULL;
+    }
+    return result + pad;
 #else
-    void *new_memory = sbrk((intptr_t)extension_size);
+    (void)length;
+    return NULL;
 #endif
-    /* NOLINTNEXTLINE(performance-no-int-to-ptr) - sbrk returns (void *)-1 on error */
-    if (new_memory == (void *)(intptr_t)-1) {
-        pthread_mutex_unlock(&pool_mutex);
+}
+
+/* Turns new memory into an arena: prologue, one free block, epilogue. */
+static block_t *init_arena(char *start, size_t length, bool from_sbrk)
+{
+    block_t *prologue = (block_t *)start;
+    write_header(prologue, PROLOGUE_PAYLOAD, 0);
+    set_footer(prologue);
+
+    block_t *block = get_next_block(prologue);
+    char *end = start + length;
+    block_t *epilogue = (block_t *)(end - HEADER_SIZE);
+    write_header(block, (size_t)((char *)epilogue - (char *)block) - HEADER_SIZE, 1);
+    set_footer(block);
+    write_header(epilogue, 0, 0);
+
+    arenas[heap.arena_count].start = start;
+    arenas[heap.arena_count].end = end;
+    arenas[heap.arena_count].from_sbrk = from_sbrk;
+    heap.arena_count++;
+    if (!heap.heap_start) {
+        heap.heap_start = start;
+    }
+    heap.heap_end = end;
+    return block;
+}
+
+/*
+ * Adds a free block of at least payload bytes to the heap and returns it,
+ * merged with its neighbours and not on the free list.
+ */
+static block_t *extend_heap_unsafe(size_t payload)
+{
+    /* Room for the block itself, plus a prologue and epilogue if needed. */
+    size_t overhead = HEADER_SIZE + PROLOGUE_PAYLOAD + 2 * HEADER_SIZE;
+    if (payload > SIZE_MAX - overhead - ARENA_CHUNK_SIZE) {
+        return NULL;
+    }
+    size_t length = payload + overhead;
+    length = length < ARENA_CHUNK_SIZE ? ARENA_CHUNK_SIZE : ALIGN_SIZE(length);
+
+    char *memory = sbrk_memory(length);
+    if (memory && heap.arena_count > 0) {
+        arena_t *last = &arenas[heap.arena_count - 1];
+        if (last->from_sbrk && memory == last->end) {
+            /* Contiguous growth: the old epilogue becomes a free block. */
+            block_t *block = (block_t *)(last->end - HEADER_SIZE);
+            char *new_end = memory + length;
+            block_t *epilogue = (block_t *)(new_end - HEADER_SIZE);
+            write_header(block, (size_t)((char *)epilogue - (char *)block) - HEADER_SIZE, 1);
+            set_footer(block);
+            write_header(epilogue, 0, 0);
+            last->end = new_end;
+            heap.heap_end = new_end;
+            return coalesce_blocks(block);
+        }
+    }
+
+    if (heap.arena_count == MAX_ARENAS) {
+        /* The arena table is full. Memory from a non-contiguous sbrk is lost;
+         * this only happens if other code keeps moving the program break. */
+        return NULL;
+    }
+    if (memory) {
+        return init_arena(memory, length, true);
+    }
+
+    /* sbrk is unavailable or failed (for example under some sandboxes). */
+    length = (length + page_size() - 1) / page_size() * page_size();
+    memory = map_memory(length);
+    if (!memory) {
+        return NULL;
+    }
+    return init_arena(memory, length, false);
+}
+
+/* Allocates from the arenas regardless of size. */
+static void *arena_alloc_unsafe(size_t payload)
+{
+    block_t *block = find_free_block(payload);
+    if (block) {
+        remove_from_free_list(block);
+    } else {
+        block = extend_heap_unsafe(payload);
+        if (!block) {
+            last_error = ALLOC_ERROR_OUT_OF_MEMORY;
+            return NULL;
+        }
+    }
+    return place_block_unsafe(block, payload);
+}
+
+/* Gives a large request its own mapping, which free() returns with munmap. */
+static void *mmap_alloc_unsafe(size_t size)
+{
+    size_t length = (HEADER_SIZE + size + page_size() - 1) / page_size() * page_size();
+    block_t *block = map_memory(length);
+    if (!block) {
         last_error = ALLOC_ERROR_OUT_OF_MEMORY;
-        handle_memory_acquisition_failure();
         return NULL;
     }
+    block->size = length - HEADER_SIZE;
+    block->is_free = 0;
+    block->magic = MMAP_MAGIC;
+    block->prev_free = NULL;
+    block->next_free = NULL;
 
-    /* Update global heap information */
-    pthread_mutex_lock(&heap.heap_mutex);
-    if (heap.heap_start == NULL) {
-        heap.heap_start = new_memory;
-    }
-    heap.heap_end = (char *)new_memory + extension_size;
-    pthread_mutex_unlock(&heap.heap_mutex);
-
-    /* Initialize pool with remaining memory */
-    void *result = new_memory;
-    heap_extension_pool = (char *)new_memory + aligned_size;
-    pool_remaining = extension_size - aligned_size;
-
-    register_memory_region(new_memory, extension_size, false);
-
-    pthread_mutex_unlock(&pool_mutex);
-    return result;
+    heap.total_allocated += block->size;
+    heap.allocation_count++;
+    heap.mmap_count++;
+    return get_ptr_from_block(block);
 }
 
-void *acquire_memory_mmap(size_t size)
-{
-    /* Round up to page boundary for mmap efficiency */
-    size_t page_size = 4096; /* Assume 4KB pages */
-    size_t page_aligned_size = ((size + page_size - 1) / page_size) * page_size;
-
-    /* Create anonymous memory mapping */
-    void *ptr =
-        mmap(NULL, page_aligned_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-    if (ptr == MAP_FAILED) {
-        switch (errno) {
-            case ENOMEM:
-                last_error = ALLOC_ERROR_OUT_OF_MEMORY;
-                break;
-            case EINVAL:
-                last_error = ALLOC_ERROR_INVALID_SIZE;
-                break;
-            default:
-                last_error = ALLOC_ERROR_OUT_OF_MEMORY;
-        }
-        handle_memory_acquisition_failure();
-        return NULL;
-    }
-
-    register_memory_region(ptr, page_aligned_size, true);
-    return ptr;
-}
-
-// cppcheck-suppress unusedFunction
-int release_memory_mmap(void *ptr, size_t size)
-{
-    (void)size; /* Suppress unused parameter warning */
-    if (!ptr)
-        return -1;
-
-    memory_region_t *region = find_memory_region(ptr);
-    if (!region || !region->is_mmap) {
-        last_error = ALLOC_ERROR_INVALID_POINTER;
-        return -1;
-    }
-
-    if (munmap(ptr, region->size) == -1) {
-        return -1;
-    }
-
-    unregister_memory_region(ptr);
-    return 0;
-}
-
-static bool should_use_mmap_for_small_allocation(size_t size)
-{
-    (void)size; /* Suppress unused parameter warning */
-    pthread_mutex_lock(&heap.heap_mutex);
-
-    /* Check fragmentation ratio */
-    if (heap.total_free > 0) {
-        double fragmentation_ratio =
-            (double)heap.total_free / (double)(heap.total_allocated + heap.total_free);
-        if (fragmentation_ratio > 0.3) { /* >30% fragmentation */
-            pthread_mutex_unlock(&heap.heap_mutex);
-            return true;
-        }
-    }
-
-    pthread_mutex_unlock(&heap.heap_mutex);
-    return false;
-}
-
-void *acquire_memory(size_t size)
+static void *malloc_unsafe(size_t size)
 {
     if (size == 0) {
+        return NULL;
+    }
+    size_t payload = payload_for_request(size);
+    if (payload == 0) {
+        last_error = ALLOC_ERROR_INVALID_SIZE;
+        return NULL;
+    }
+    if (payload >= MMAP_THRESHOLD) {
+        return mmap_alloc_unsafe(size);
+    }
+    return arena_alloc_unsafe(payload);
+}
+
+/*
+ * Checks that ptr is something this allocator handed out and returns its
+ * header. Aborts on anything else, because continuing would corrupt the heap.
+ */
+static block_t *checked_block_unsafe(void *ptr)
+{
+    if (!IS_ALIGNED(ptr)) {
+        fatal_error(ALLOC_ERROR_MISALIGNED, "free of misaligned pointer", ptr);
+    }
+    block_t *block = get_block_from_ptr(ptr);
+    const arena_t *arena = find_arena(block);
+
+    if (arena) {
+        block_status_t status = verify_block_integrity(block);
+        if (status != BLOCK_VALID || block->magic != MAGIC_NUMBER) {
+            fatal_error(ALLOC_ERROR_CORRUPTION, "heap corruption (bad block header)", ptr);
+        }
+        if (block->is_free) {
+            fatal_error(ALLOC_ERROR_DOUBLE_FREE, "double free", ptr);
+        }
+        if (get_footer(block) != block->size) {
+            fatal_error(ALLOC_ERROR_CORRUPTION, "heap corruption (bad footer)", ptr);
+        }
+        return block;
+    }
+
+    /* Not in an arena: it must be a block with its own mapping, which starts
+     * on a page boundary. Check that before reading the header. */
+    if ((uintptr_t)block % page_size() != 0) {
+        fatal_error(ALLOC_ERROR_INVALID_POINTER, "free of pointer not from malloc", ptr);
+    }
+    if (block->magic != MMAP_MAGIC || block->is_free != 0 ||
+        (block->size + HEADER_SIZE) % page_size() != 0) {
+        if (block->magic == MAGIC_NUMBER || block->magic == MMAP_MAGIC) {
+            fatal_error(ALLOC_ERROR_CORRUPTION, "heap corruption (bad block header)", ptr);
+        }
+        fatal_error(ALLOC_ERROR_INVALID_POINTER, "free of pointer not from malloc", ptr);
+    }
+    return block;
+}
+
+static void free_unsafe(void *ptr)
+{
+    block_t *block = checked_block_unsafe(ptr);
+
+    if (block->magic == MMAP_MAGIC) {
+        heap.total_allocated -= block->size;
+        heap.allocation_count--;
+        heap.mmap_count--;
+        block->magic = 0; /* A second free of this pointer will not find MMAP_MAGIC */
+        munmap(block, HEADER_SIZE + block->size);
+        return;
+    }
+
+    heap.total_allocated -= block->size - FOOTER_SIZE;
+    heap.allocation_count--;
+    block->is_free = 1;
+    set_footer(block);
+    block = coalesce_blocks(block);
+    add_to_free_list(block);
+}
+
+static size_t usable_size(const block_t *block)
+{
+    return block->magic == MMAP_MAGIC ? block->size : block->size - FOOTER_SIZE;
+}
+
+static void *realloc_unsafe(void *ptr, size_t size)
+{
+    block_t *block = checked_block_unsafe(ptr);
+    size_t old_usable = usable_size(block);
+
+    if (block->magic == MMAP_MAGIC) {
+        if (size <= old_usable) {
+            return ptr;
+        }
+    } else {
+        size_t payload = payload_for_request(size);
+        if (payload == 0) {
+            last_error = ALLOC_ERROR_INVALID_SIZE;
+            return NULL;
+        }
+
+        if (payload > block->size) {
+            /* Grow in place by absorbing a free block that follows. */
+            block_t *next = get_next_block(block);
+            if (next->is_free && next->magic == MAGIC_NUMBER &&
+                block->size + HEADER_SIZE + next->size >= payload) {
+                remove_from_free_list(next);
+                heap.total_allocated -= block->size - FOOTER_SIZE;
+                block->size += HEADER_SIZE + next->size;
+                memset(next, 0xDD, HEADER_SIZE);
+                heap.total_allocated += block->size - FOOTER_SIZE;
+                set_footer(block);
+            }
+        }
+
+        if (payload <= block->size) {
+            /* Shrink in place, returning the tail to the free list. */
+            size_t before = block->size;
+            block_t *rest = split_block(block, payload);
+            if (rest) {
+                heap.total_allocated -= before - block->size;
+                rest = coalesce_blocks(rest);
+                add_to_free_list(rest);
+            }
+            return ptr;
+        }
+    }
+
+    /* Move: allocate a new block, copy, free the old one. */
+    void *new_ptr = malloc_unsafe(size);
+    if (!new_ptr) {
+        return NULL;
+    }
+    memcpy(new_ptr, ptr, old_usable < size ? old_usable : size);
+    free_unsafe(ptr);
+    return new_ptr;
+}
+
+static void *aligned_alloc_unsafe(size_t alignment, size_t size)
+{
+    if (alignment <= ALIGNMENT) {
+        return malloc_unsafe(size == 0 ? 1 : size);
+    }
+    size_t payload = payload_for_request(size == 0 ? 1 : size);
+    if (payload == 0 || alignment > SIZE_MAX / 4 || payload > SIZE_MAX / 2 - alignment) {
         last_error = ALLOC_ERROR_INVALID_SIZE;
         return NULL;
     }
 
-    size_t aligned_size = ALIGN_SIZE(size);
-
-#ifdef __APPLE__
-    /* On macOS, use mmap for all allocations due to sbrk deprecation */
-    return acquire_memory_mmap(aligned_size);
-#else
-    /* Large allocations use mmap */
-    if (aligned_size >= MMAP_THRESHOLD) {
-        return acquire_memory_mmap(aligned_size);
-    }
-
-    /* Check if we should use mmap for small allocation */
-    if (should_use_mmap_for_small_allocation(aligned_size)) {
-        return acquire_memory_mmap(aligned_size);
-    }
-
-    return acquire_memory_sbrk(aligned_size);
-#endif
-}
-
-/* Standard Allocator Interface */
-void *malloc(size_t size)
-{
-    /* Initialize allocator on first use */
-    if (!allocator_initialized) {
-        if (allocator_init() != 0) {
-            return NULL;
-        }
-    }
-
-    if (size == 0) {
-        return NULL; /* Standard behavior */
-    }
-
-    /* Ensure minimum allocation size */
-    size_t actual_size = (size < MIN_ALLOC_SIZE) ? MIN_ALLOC_SIZE : size;
-    size_t aligned_size = ALIGN_SIZE(actual_size);
-
-    /* Try to find suitable free block */
-    block_t *block = find_free_block(aligned_size);
-
-    if (block) {
-        /* Remove from free list */
-        remove_from_free_list(block);
-
-        /* Split block if it's significantly larger */
-        if (can_split_block(block, aligned_size)) {
-            block_t *new_free_block = split_block(block, aligned_size);
-            if (new_free_block) {
-                add_to_free_list(new_free_block);
-            }
-        }
-
-        /* Initialize as allocated block */
-        initialize_allocated_block(block, aligned_size);
-
-        pthread_mutex_lock(&heap.heap_mutex);
-        heap.total_allocated += aligned_size;
-        heap.allocation_count++;
-        pthread_mutex_unlock(&heap.heap_mutex);
-
-        return get_ptr_from_block(block);
-    }
-
-    /* No suitable free block - acquire new memory */
-    size_t total_size = HEADER_SIZE + aligned_size;
-    void *memory = acquire_memory(total_size);
-
-    if (!memory) {
+    /*
+     * Allocate enough to find an aligned address that leaves room for a
+     * whole free block in front of it, then split that front part off.
+     */
+    void *raw = arena_alloc_unsafe(payload + alignment + MIN_BLOCK_SIZE);
+    if (!raw) {
         return NULL;
     }
+    if ((uintptr_t)raw % alignment == 0) {
+        block_t *block = get_block_from_ptr(raw);
+        heap.total_allocated -= block->size - FOOTER_SIZE;
+        block_t *rest = split_block(block, payload);
+        if (rest) {
+            rest = coalesce_blocks(rest);
+            add_to_free_list(rest);
+        }
+        heap.total_allocated += block->size - FOOTER_SIZE;
+        return raw;
+    }
 
-    /* Initialize block in new memory */
-    block = (block_t *)memory;
-    initialize_allocated_block(block, aligned_size);
+    block_t *front = get_block_from_ptr(raw);
+    uintptr_t aligned = ((uintptr_t)raw + MIN_BLOCK_SIZE + alignment - 1) & ~(alignment - 1);
+    block_t *block = (block_t *)(aligned - HEADER_SIZE);
 
+    size_t front_size = (size_t)((char *)block - (char *)raw);
+    size_t block_size = front->size - front_size - HEADER_SIZE;
+    heap.total_allocated -= front->size - FOOTER_SIZE;
+
+    write_header(block, block_size, 0);
+    set_footer(block);
+
+    front->size = front_size;
+    front->is_free = 1;
+    set_footer(front);
+    front = coalesce_blocks(front);
+    add_to_free_list(front);
+
+    block_t *rest = split_block(block, payload);
+    if (rest) {
+        rest = coalesce_blocks(rest);
+        add_to_free_list(rest);
+    }
+    heap.total_allocated += block->size - FOOTER_SIZE;
+    return (void *)aligned;
+}
+
+/* -------------------------------------------------------------------------
+ * Public interface
+ * ---------------------------------------------------------------------- */
+
+int allocator_init(void)
+{
+    (void)page_size(); /* Cache the page size before any threads start */
+    register_atfork_once();
+    allocator_initialized = true;
+    return 0;
+}
+
+void *malloc(size_t size)
+{
+    if (UNLIKELY(!allocator_initialized)) {
+        allocator_init();
+    }
     pthread_mutex_lock(&heap.heap_mutex);
-    heap.total_allocated += aligned_size;
-    heap.allocation_count++;
+    void *result = malloc_unsafe(size);
     pthread_mutex_unlock(&heap.heap_mutex);
-
-    return get_ptr_from_block(block);
+    if (!result && size != 0) {
+        errno = ENOMEM;
+    }
+    return result;
 }
 
 void free(void *ptr)
 {
-    if (!ptr)
-        return;
-
-    /* Get block header */
-    block_t *block = get_block_from_ptr(ptr);
-
-    /* Verify block integrity */
-    block_status_t status = verify_block_integrity(block);
-    if (status != BLOCK_VALID) {
-        if (status == BLOCK_CORRUPT_MAGIC) {
-            fprintf(stderr, "Heap corruption detected: invalid magic number at %p\n", ptr);
-        } else if (status == BLOCK_INVALID_FREE_STATE) {
-            fprintf(stderr, "Double free detected at %p\n", ptr);
-        }
-        abort();
-    }
-
-    /* Validate the free request */
-    if (!validate_free_request(block, ptr)) {
+    if (!ptr) {
         return;
     }
-
-    /* Update statistics */
     pthread_mutex_lock(&heap.heap_mutex);
-    heap.total_allocated -= block->size;
-    heap.allocation_count--;
+    free_unsafe(ptr);
     pthread_mutex_unlock(&heap.heap_mutex);
-
-    /* Convert to free block and add to free list */
-    initialize_free_block(block, block->size);
-    add_to_free_list(block);
 }
 
-// cppcheck-suppress unusedFunction
 void *calloc(size_t nmemb, size_t size)
 {
-    /* Check for overflow */
     if (nmemb != 0 && size > SIZE_MAX / nmemb) {
-        last_error = ALLOC_ERROR_INVALID_SIZE;
+        errno = ENOMEM;
         return NULL;
     }
-
-    size_t total_size = nmemb * size;
-    void *ptr = malloc(total_size);
-
+    size_t total = nmemb * size;
+    void *ptr = malloc(total);
     if (ptr) {
-        memset(ptr, 0, total_size);
+        memset(ptr, 0, total);
     }
-
     return ptr;
 }
 
-// cppcheck-suppress unusedFunction
 void *realloc(void *ptr, size_t size)
 {
     if (!ptr) {
         return malloc(size);
     }
-
     if (size == 0) {
         free(ptr);
         return NULL;
     }
+    pthread_mutex_lock(&heap.heap_mutex);
+    void *result = realloc_unsafe(ptr, size);
+    pthread_mutex_unlock(&heap.heap_mutex);
+    if (!result) {
+        errno = ENOMEM;
+    }
+    return result;
+}
 
-    block_t *block = get_block_from_ptr(ptr);
-    if (verify_block_integrity(block) != BLOCK_VALID) {
-        last_error = ALLOC_ERROR_CORRUPTION;
+void *aligned_alloc(size_t alignment, size_t size)
+{
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        errno = EINVAL;
         return NULL;
     }
-
-    size_t current_size = block->size;
-    size_t new_size = ALIGN_SIZE(size);
-
-    /* If new size fits in current block, just return */
-    if (new_size <= current_size) {
-        return ptr;
+    if (UNLIKELY(!allocator_initialized)) {
+        allocator_init();
     }
-
-    /* Need to allocate new block */
-    void *new_ptr = malloc(size);
-    if (!new_ptr) {
-        return NULL;
+    pthread_mutex_lock(&heap.heap_mutex);
+    void *result = aligned_alloc_unsafe(alignment, size);
+    pthread_mutex_unlock(&heap.heap_mutex);
+    if (!result) {
+        errno = ENOMEM;
     }
-
-    /* Copy data and free old block */
-    memcpy(new_ptr, ptr, current_size);
-    free(ptr);
-
-    return new_ptr;
+    return result;
 }
 
-/* Error Handling */
-static void handle_memory_acquisition_failure(void)
+int posix_memalign(void **memptr, size_t alignment, size_t size)
 {
-    time_t now = time(NULL);
-    mem_stats.sbrk_failures++;
-    mem_stats.last_failure_time = now;
+    if (alignment < sizeof(void *) || (alignment & (alignment - 1)) != 0) {
+        return EINVAL;
+    }
+    void *result = aligned_alloc(alignment, size);
+    if (!result) {
+        return ENOMEM;
+    }
+    *memptr = result;
+    return 0;
+}
 
-    /* Enter emergency mode if failures are frequent */
-    if (mem_stats.sbrk_failures + mem_stats.mmap_failures > 10) {
-        mem_stats.emergency_mode = true;
-        trigger_emergency_cleanup();
+void *memalign(size_t alignment, size_t size)
+{
+    return aligned_alloc(alignment, size);
+}
+
+void *valloc(size_t size)
+{
+    return aligned_alloc(page_size(), size);
+}
+
+void *pvalloc(size_t size)
+{
+    size_t rounded = (size + page_size() - 1) / page_size() * page_size();
+    return aligned_alloc(page_size(), rounded == 0 ? page_size() : rounded);
+}
+
+size_t malloc_usable_size(void *ptr)
+{
+    if (!ptr) {
+        return 0;
+    }
+    pthread_mutex_lock(&heap.heap_mutex);
+    size_t result = usable_size(checked_block_unsafe(ptr));
+    pthread_mutex_unlock(&heap.heap_mutex);
+    return result;
+}
+
+/*
+ * Memory is returned to the operating system when the process exits. Arenas
+ * cannot be released early: other code (including the C library) may still
+ * hold pointers into them. Kept for API compatibility.
+ */
+void allocator_cleanup(void)
+{
+}
+
+void allocator_stats(void)
+{
+    /* Copy under the lock, print after releasing it: printf may call malloc. */
+    pthread_mutex_lock(&heap.heap_mutex);
+    heap_info_t snapshot = heap;
+    pthread_mutex_unlock(&heap.heap_mutex);
+
+    printf("=== Memory Allocator Statistics ===\n");
+    printf("Allocated (usable bytes): %zu\n", snapshot.total_allocated);
+    printf("Free (usable bytes):      %zu\n", snapshot.total_free);
+    printf("Live allocations:         %zu (%zu with their own mapping)\n",
+           snapshot.allocation_count,
+           snapshot.mmap_count);
+    printf("Arenas:                   %zu\n", snapshot.arena_count);
+    if (snapshot.total_allocated + snapshot.total_free > 0) {
+        double fragmentation = (double)snapshot.total_free /
+                               (double)(snapshot.total_allocated + snapshot.total_free) * 100.0;
+        printf("Free share of heap:       %.2f%%\n", fragmentation);
     }
 }
 
-static void trigger_emergency_cleanup(void)
-{
-    /* Future implementation: aggressive cleanup strategies */
-}
+/* -------------------------------------------------------------------------
+ * Debugging
+ * ---------------------------------------------------------------------- */
 
-/* Utility Functions */
-// cppcheck-suppress unusedFunction
 bool is_valid_heap_pointer(const void *ptr)
 {
-    if (!ptr)
-        return false;
-
-    /* Check if pointer falls within known memory regions */
-    const memory_region_t *region = find_memory_region(ptr);
-    return region != NULL;
+    pthread_mutex_lock(&heap.heap_mutex);
+    bool result = ptr && find_arena(ptr) != NULL;
+    pthread_mutex_unlock(&heap.heap_mutex);
+    return result;
 }
 
-// cppcheck-suppress unusedFunction
+/*
+ * Walks every arena and the free list and checks the invariants the allocator
+ * relies on. Returns false at the first violation.
+ */
+static bool heap_consistency_check_unsafe(void)
+{
+    size_t free_blocks = 0;
+    size_t free_bytes = 0;
+
+    for (size_t i = 0; i < heap.arena_count; i++) {
+        block_t *block = (block_t *)arenas[i].start;
+        block_t *epilogue = (block_t *)(arenas[i].end - HEADER_SIZE);
+        bool prev_free = false;
+
+        while (block != epilogue) {
+            if ((char *)block > (char *)epilogue || verify_block_integrity(block) != BLOCK_VALID ||
+                block->magic != MAGIC_NUMBER || get_footer(block) != block->size) {
+                return false;
+            }
+            if (block->is_free) {
+                if (prev_free) {
+                    return false; /* Two adjacent free blocks were not merged */
+                }
+                free_blocks++;
+                free_bytes += block->size - FOOTER_SIZE;
+            }
+            prev_free = block->is_free;
+            block = get_next_block(block);
+        }
+        if (epilogue->size != 0 || epilogue->is_free) {
+            return false;
+        }
+    }
+
+    size_t listed = 0;
+    const block_t *prev = NULL;
+    for (block_t *block = heap.free_head; block; block = block->next_free) {
+        if (!block->is_free || block->prev_free != prev || !find_arena(block)) {
+            return false;
+        }
+        prev = block;
+        if (++listed > free_blocks) {
+            return false; /* Cycle, or a block listed that the walk did not see */
+        }
+    }
+    return listed == free_blocks && free_bytes == heap.total_free;
+}
+
+bool heap_consistency_check(void)
+{
+    pthread_mutex_lock(&heap.heap_mutex);
+    bool result = heap_consistency_check_unsafe();
+    pthread_mutex_unlock(&heap.heap_mutex);
+    return result;
+}
+
+/* Writes a line to stdout with write(2), which does not allocate. */
+static void print_line(const char *line, int len)
+{
+    if (len > 0) {
+        size_t to_write = (size_t)len < 128 ? (size_t)len : 127;
+        ssize_t written = write(STDOUT_FILENO, line, to_write);
+        (void)written;
+    }
+}
+
+void print_heap_layout(void)
+{
+    char line[128];
+    fflush(stdout);
+    pthread_mutex_lock(&heap.heap_mutex);
+    for (size_t i = 0; i < heap.arena_count; i++) {
+        size_t length = (size_t)(arenas[i].end - arenas[i].start);
+        int len =
+            snprintf(line, sizeof(line), "arena %p (%zu bytes)\n", (void *)arenas[i].start, length);
+        print_line(line, len);
+        block_t *block = get_next_block((block_t *)arenas[i].start); /* Skip prologue */
+        block_t *epilogue = (block_t *)(arenas[i].end - HEADER_SIZE);
+        while (block < epilogue) {
+            len = snprintf(line,
+                           sizeof(line),
+                           "  block %p size %6zu %s\n",
+                           (void *)block,
+                           block->size,
+                           block->is_free ? "free" : "used");
+            print_line(line, len);
+            block = get_next_block(block);
+        }
+    }
+    pthread_mutex_unlock(&heap.heap_mutex);
+}
+
+void print_free_list(void)
+{
+    char line[128];
+    fflush(stdout);
+    pthread_mutex_lock(&heap.heap_mutex);
+    for (block_t *block = heap.free_head; block; block = block->next_free) {
+        int len = snprintf(line, sizeof(line), "free %p size %6zu\n", (void *)block, block->size);
+        print_line(line, len);
+    }
+    pthread_mutex_unlock(&heap.heap_mutex);
+}
+
+/* -------------------------------------------------------------------------
+ * Error handling
+ * ---------------------------------------------------------------------- */
+
 const char *get_error_string(alloc_error_t error)
 {
     switch (error) {
@@ -696,62 +979,9 @@ const char *get_error_string(alloc_error_t error)
     }
 }
 
-// cppcheck-suppress unusedFunction
-void allocator_stats(void)
+void set_error_handler(void (*handler)(alloc_error_t, const char *))
 {
     pthread_mutex_lock(&heap.heap_mutex);
-
-    printf("=== Memory Allocator Statistics ===\n");
-    printf("Total allocated: %zu bytes\n", heap.total_allocated);
-    printf("Total free: %zu bytes\n", heap.total_free);
-    printf("Active allocations: %zu\n", heap.allocation_count);
-    printf("Heap start: %p\n", heap.heap_start);
-    printf("Heap end: %p\n", heap.heap_end);
-
-    if (heap.total_allocated + heap.total_free > 0) {
-        double fragmentation =
-            (double)heap.total_free / (double)(heap.total_allocated + heap.total_free) * 100.0;
-        printf("Fragmentation: %.2f%%\n", fragmentation);
-    }
-
-    printf("Emergency mode: %s\n", mem_stats.emergency_mode ? "YES" : "NO");
-    printf("sbrk failures: %d\n", mem_stats.sbrk_failures);
-    printf("mmap failures: %d\n", mem_stats.mmap_failures);
-
+    error_handler = handler;
     pthread_mutex_unlock(&heap.heap_mutex);
 }
-
-// cppcheck-suppress unusedFunction
-void allocator_cleanup(void)
-{
-    if (!allocator_initialized)
-        return;
-
-    pthread_mutex_destroy(&heap.heap_mutex);
-    pthread_mutex_destroy(&pool_mutex);
-    pthread_mutex_destroy(&region_mutex);
-
-    /* Free memory region tracking */
-    memory_region_t *current = memory_regions;
-    while (current) {
-        memory_region_t *next = current->next;
-        free(current);
-        current = next;
-    }
-
-    allocator_initialized = false;
-}
-
-/* Missing function implementations */
-static bool validate_free_request(const block_t *block, const void *ptr)
-{
-    /* Check if already free (double free detection) */
-    if (block->is_free) {
-        fprintf(stderr, "Double free detected at %p\n", ptr);
-        abort();
-        return false;
-    }
-    return true;
-}
-
-#pragma GCC diagnostic pop

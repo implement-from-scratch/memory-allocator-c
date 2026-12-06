@@ -74,11 +74,6 @@ typedef struct {
 } thread_test_data_t;
 
 /* Test Helper Functions */
-static bool is_power_of_two(size_t n)
-{
-    return n > 0 && (n & (n - 1)) == 0;
-}
-
 static void fill_pattern(void *ptr, size_t size, unsigned char pattern)
 {
     memset(ptr, pattern, size);
@@ -187,7 +182,9 @@ void test_calloc_functionality(void)
     }
 
     /* Test overflow detection */
-    void *overflow_ptr = calloc(SIZE_MAX / 2, SIZE_MAX / 2);
+    /* volatile keeps the compiler from rejecting the oversized request. */
+    volatile size_t half = SIZE_MAX / 2;
+    void *overflow_ptr = calloc(half, half);
     ASSERT_TEST(overflow_ptr == NULL, "calloc should detect overflow");
 
     free(ptr);
@@ -322,8 +319,11 @@ static bool child_aborts(void (*fn)(void))
 static void do_double_free(void)
 {
     void *ptr = malloc(64);
+    /* The volatile copy hides the intentional double free from the compiler. */
+    void *volatile alias = ptr;
     free(ptr);
-    free(ptr);
+    // cppcheck-suppress doubleFree
+    free(alias);
 }
 
 static void do_corrupt_free(void)
@@ -527,6 +527,7 @@ void test_fragmentation_resistance(void)
 
     for (int cycle = 0; cycle < cycles; cycle++) {
         void **ptrs = malloc(allocs_per_cycle * sizeof(void *));
+        ASSERT_TEST(ptrs != NULL, "Pointer array allocation failed");
 
         /* Allocate blocks */
         for (int i = 0; i < allocs_per_cycle; i++) {
@@ -586,11 +587,13 @@ void test_extreme_sizes(void)
     TEST_START("extreme size handling");
 
     /* Test very large allocation */
-    void *huge = malloc(SIZE_MAX / 2);
+    volatile size_t huge_size = SIZE_MAX / 2;
+    void *huge = malloc(huge_size);
     ASSERT_TEST(huge == NULL, "Huge allocation should fail");
 
     /* Test allocation that would overflow when aligned */
-    void *overflow = malloc(SIZE_MAX - 8);
+    volatile size_t overflow_size = SIZE_MAX - 8;
+    void *overflow = malloc(overflow_size);
     ASSERT_TEST(overflow == NULL, "Overflow allocation should fail");
 
     TEST_PASS();
@@ -666,7 +669,7 @@ void run_all_tests(void)
     allocator_cleanup();
 }
 
-int main(int argc, char *argv[])
+int main(void)
 {
     /* Set random seed for reproducible tests */
     srand(42);

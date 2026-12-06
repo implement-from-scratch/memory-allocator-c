@@ -73,7 +73,7 @@ v                                            v
 
 ## Building and Testing
 
-Linux (CI runs on Ubuntu) or macOS. Requires a C11 compiler and `make`.
+Linux, with a C11 compiler and `make`. CI runs on Ubuntu. The code has a macOS path (arenas come from `mmap`), but it is not tested: on macOS the C library's own allocations do not go through a `malloc` defined in the program, so pointers from functions like `strdup` would reach this `free` and be rejected.
 
 ```bash
 make build                  # build/libmemory-allocator.a and the shared library

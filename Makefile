@@ -50,7 +50,7 @@ SHARED_LIB := $(BUILD_DIR)/lib$(PROJECT_NAME).so
 SHARED_FLAGS := -shared -Wl,-soname,lib$(PROJECT_NAME).so
 endif
 
-.PHONY: all build test test-one check format format-check lint sanitize valgrind coverage \
+.PHONY: all build test test-one check format format-check lint sanitize valgrind coverage docker-check \
 	clean help
 
 all: build
@@ -113,6 +113,14 @@ coverage:
 clean:
 	rm -rf $(BUILD_DIR) *.gcov
 
+# Run `make check` and `make sanitize` inside the Dockerfile's environment
+# (Linux, same tools as CI). SYS_PTRACE lets LeakSanitizer run in a container.
+DOCKER_IMAGE := ifs-memory-allocator-dev
+docker-check:
+	docker build -t $(DOCKER_IMAGE) .
+	docker run --rm --cap-add=SYS_PTRACE -u "$$(id -u):$$(id -g)" -v "$(CURDIR)":/work \
+		$(DOCKER_IMAGE) sh -c 'make check && make sanitize'
+
 help:
 	@echo "build             Build static and shared libraries in build/"
 	@echo "test              Build and run every tests/*.c program"
@@ -120,5 +128,6 @@ help:
 	@echo "check             format-check + lint + test"
 	@echo "sanitize          Run tests under UBSan"
 	@echo "valgrind          Run tests under valgrind"
+	@echo "docker-check      Run check and sanitize in the Dockerfile's image"
 	@echo "coverage          Build with --coverage, run tests, write .gcov files"
 	@echo "DEBUG=1           Build with -O0 -g3"

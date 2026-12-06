@@ -1,453 +1,98 @@
-# Chapter 02: Block Structure and Alignment Mathematics
+# Chapter 02: Block Structure
 
-Having established the architectural foundation in Chapter 01, we now implement the fundamental building blocks of our allocator: the block header structure and the mathematical operations that ensure proper memory alignment. This chapter transforms theoretical concepts into working C code.
+`free(p)` gets a pointer and nothing else. The allocator needs the block's size, whether it is free, and (for merging) where its neighbours are. All of that is stored in the memory itself, in a header in front of every block and a footer at its end.
 
-## Block Header Implementation
-
-The block header serves as the control structure for every allocation in our system. Its design must balance metadata completeness with memory efficiency while maintaining strict alignment requirements.
-
-### Core Header Definition
+## The header
 
 ```c
-#include <stdint.h>
-#include <stddef.h>
-
-#define MAGIC_NUMBER 0xDEADBEEF
-#define ALIGNMENT 16
-#define HEADER_SIZE sizeof(block_t)
-
 typedef struct block {
-    size_t size;           // Size of user data area (excluding header)
-    uint32_t is_free;      // 0 = allocated, 1 = free
-    uint32_t magic;        // Magic number for corruption detection
+    size_t size;      /* Bytes after the header, including the footer */
+    uint32_t is_free; /* 0 = allocated, 1 = free */
+    uint32_t magic;   /* MAGIC_NUMBER or MMAP_MAGIC */
 
-    // Free list pointers (only valid when is_free == 1)
-    struct block* prev_free;
-    struct block* next_free;
+    /* Free list pointers - only valid when is_free == 1 */
+    struct block *prev_free;
+    struct block *next_free;
 } block_t;
 ```
 
-### Memory Layout Verification
+On a 64-bit system this is 32 bytes: 8 for `size`, 4 each for `is_free` and `magic`, and 8 for each list pointer. The user's memory starts right after it:
 
-The compiler must arrange our structure to satisfy alignment requirements. We need to verify that the structure layout matches our expectations, ensuring fields are positioned correctly and the total size meets alignment constraints. This verification prevents subtle bugs that could arise from incorrect memory layout assumptions. Let's verify the layout mathematically:
+```text
+  block_t *                      user pointer
+  |                              |
+  v                              v
+  +------+---------+-------+-----+-----+------------------------+--------+
+  | size | is_free | magic | prev_free | next_free | user data  | footer |
+  |  8   |    4    |   4   |     8     |     8     |            |   8    |
+  +------+---------+-------+-----+-----+------------------------+--------+
+  |<------------- HEADER_SIZE -------------------->|<------- size ------>|
+```
+
+- **`size`** counts every byte after the header: the user's bytes and the 8-byte footer.
+- **`magic`** is a fixed value (`0xDEADBEEF` for blocks in an arena, `0xFEEDFACE` for blocks with their own mapping). A pointer that was never returned by `malloc`, or a header that a buffer overflow has overwritten, is unlikely to contain it (chapter 7).
+- **`prev_free`** and **`next_free`** link free blocks together. They only mean something while the block is free.
+
+Keeping the list pointers in every header costs 16 bytes per allocated block. Many allocators instead store them inside the free block's user area, which nobody is using. This one keeps them in the header for clarity: the user area is never touched by the allocator.
+
+## Converting between header and user pointer
 
 ```c
-#include <assert.h>
-
-void verify_block_layout(void) {
-    // Verify total structure size is 16-byte aligned
-    assert(sizeof(block_t) % ALIGNMENT == 0);
-
-    // Verify critical field offsets
-    assert(offsetof(block_t, size) == 0);
-    assert(offsetof(block_t, is_free) == 8);
-    assert(offsetof(block_t, magic) == 12);
-    assert(offsetof(block_t, prev_free) == 16);
-    assert(offsetof(block_t, next_free) == 24);
-
-    // Total size should be 32 bytes (16 + 16 for free list pointers)
-    assert(sizeof(block_t) == 32);
+static inline block_t *get_block_from_ptr(void *ptr)
+{
+    return ptr ? (block_t *)((uintptr_t)ptr - sizeof(block_t)) : NULL;
 }
 ```
 
-### Block State Management
+The header is exactly `sizeof(block_t)` bytes before the pointer the user holds. The arithmetic goes through `uintptr_t` rather than `char *`: to the compiler, the memory before the user's pointer is outside the object `malloc` returned, and with optimization on, GCC warns that pointer arithmetic there is out of bounds. Integer arithmetic says what is meant.
 
-Blocks transition between allocated and free states throughout their lifetime. The memory layout differs between these states because free blocks require additional metadata for list management, while allocated blocks minimize overhead. Understanding these state differences is crucial for correct pointer manipulation and memory safety. Each block exists in one of two states, with different memory layout implications:
-
-**Allocated Block**:
-- Uses only first 16 bytes of header
-- Free list pointers are undefined and may contain user data
-- Magic number must remain intact for integrity checking
-
-**Free Block**:
-- Uses full 32-byte header structure
-- Free list pointers maintain doubly-linked list invariants
-- User data area is available for temporary storage
-
-## Alignment Mathematics Implementation
-
-Memory alignment calculations form the performance-critical path of our allocator. We implement these operations using efficient bit manipulation techniques.
-
-### Primary Alignment Function
+## The footer
 
 ```c
-static inline size_t align_size(size_t size) {
-    // For 16-byte alignment: (size + 15) & ~15
-    return (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
+static void set_footer(block_t *block)
+{
+    size_t *footer = (size_t *)((char *)block + HEADER_SIZE + block->size - FOOTER_SIZE);
+    *footer = block->size;
 }
 ```
 
-### Mathematical Verification
+The last 8 bytes of every arena block repeat its size. That gives `free` a way to find the block **before** any block: the 8 bytes just in front of a header are the previous block's footer, so its size, so its header address (chapter 5). This is Knuth's **boundary tag** technique.
 
-Let's prove this formula works correctly for our 16-byte alignment requirement:
+The footer sits after the user's bytes, not inside them, so it stays valid while the block is allocated. That is why the usable size of a block is `size - FOOTER_SIZE`, and why `malloc_usable_size` reports exactly that.
 
-For alignment boundary a = 16 = 2^4:
-- Alignment mask: a - 1 = 15 = 0x0F 
-- Inverse mask: ~(a - 1) = 0xFFFFFFF0
+## Alignment
 
-The formula (size + 15) & 0xFFFFFFF0 effectively:
-1. Adds 15 to round up to next multiple of 16
-2. Clears the low 4 bits to enforce 16-byte boundary
-
-### Alignment Verification Tests
+Every pointer `malloc` returns must be suitably aligned for any type. On x86-64 and arm64 that is 16 bytes (`long double` and SIMD types need it).
 
 ```c
-void test_alignment_calculations(void) {
-    // Test boundary cases
-    assert(align_size(0) == 0);
-    assert(align_size(1) == 16);
-    assert(align_size(15) == 16);
-    assert(align_size(16) == 16);
-    assert(align_size(17) == 32);
-    assert(align_size(31) == 32);
-    assert(align_size(32) == 32);
+#define ALIGNMENT 16
+...
+#define ALIGN_SIZE(size) (((size) + ALIGNMENT - 1) & ~((size_t)ALIGNMENT - 1))
+#define IS_ALIGNED(ptr) (((uintptr_t)(ptr) % ALIGNMENT) == 0)
+```
 
-    // Test larger sizes
-    assert(align_size(100) == 112);  // (100 + 15) & ~15 = 115 & ~15 = 112
-    assert(align_size(1000) == 1008); // (1000 + 15) & ~15 = 1015 & ~15 = 1008
+`ALIGN_SIZE` rounds up to a multiple of 16: adding 15 pushes any value that is not already a multiple past the next one, and the mask clears the low four bits. 1 becomes 16, 16 stays 16, 17 becomes 32.
 
-    // Verify all results are 16-byte aligned
-    for (size_t i = 1; i <= 1000; i++) {
-        size_t aligned = align_size(i);
-        assert(aligned % ALIGNMENT == 0);
-        assert(aligned >= i);
-        assert(aligned < i + ALIGNMENT);
+Alignment holds by construction. Arenas start on a 16-byte boundary (chapter 3), the header is 32 bytes, and every block's `size` is a multiple of 16. So every header, and every user pointer 32 bytes after it, is aligned.
+
+## From request to block size
+
+```c
+static size_t payload_for_request(size_t size)
+{
+    if (size > SIZE_MAX - HEADER_SIZE - FOOTER_SIZE - 2 * ALIGNMENT - page_size()) {
+        return 0;
     }
+    size_t payload = ALIGN_SIZE(size + FOOTER_SIZE);
+    return payload < MIN_BLOCK_PAYLOAD ? MIN_BLOCK_PAYLOAD : payload;
 }
 ```
 
-## Address Arithmetic and Pointer Manipulation
-
-Converting between user pointers and block headers requires precise address arithmetic that maintains alignment invariants.
-
-### User Pointer to Header Conversion
-
-When applications call free() with a pointer returned by malloc(), we need to recover the block header that precedes the user data. This conversion requires subtracting the header size from the user pointer, ensuring we account for the exact memory layout. The operation must handle NULL pointers and maintain type safety. The implementation:
+A request for `n` bytes needs `n` plus the footer, rounded up to 16: 100 bytes become a 112-byte payload. There is also a minimum, so that every block can hold a footer and a little data; with `MIN_ALLOC_SIZE` at 16 bytes it is 32, so a request for 1 byte gets a 32-byte payload:
 
 ```c
-static inline block_t* get_block_from_ptr(void* ptr) {
-    if (!ptr) return NULL;
-
-    // Header is exactly one header_size before user data
-    return (block_t*)((char*)ptr - HEADER_SIZE);
-}
+#define MIN_BLOCK_PAYLOAD ALIGN_SIZE(MIN_ALLOC_SIZE + FOOTER_SIZE)
+#define MIN_BLOCK_SIZE (HEADER_SIZE + MIN_BLOCK_PAYLOAD)
 ```
 
-### Header to User Pointer Conversion
-
-After allocating a block, we must return a pointer to the user data area, not the header. This conversion adds the header size to the block address, positioning the pointer at the start of the usable memory region. This is the inverse operation of header recovery and must produce pointers that satisfy alignment requirements. The implementation:
-
-```c
-static inline void* get_ptr_from_block(block_t* block) {
-    if (!block) return NULL;
-
-    // User data begins immediately after header
-    return (void*)((char*)block + HEADER_SIZE);
-}
-```
-
-### Address Validation
-
-```c
-static bool is_aligned(void* ptr) {
-    return ((uintptr_t)ptr % ALIGNMENT) == 0;
-}
-
-static bool validate_block_address(block_t* block) {
-    // Block header must be 16-byte aligned
-    if (!is_aligned(block)) {
-        return false;
-    }
-
-    // User pointer must also be 16-byte aligned
-    void* user_ptr = get_ptr_from_block(block);
-    if (!is_aligned(user_ptr)) {
-        return false;
-    }
-
-    return true;
-}
-```
-
-## Block Initialization and Management
-
-Every block requires proper initialization to maintain allocator invariants and enable error detection.
-
-### Allocated Block Initialization
-
-```c
-static void initialize_allocated_block(block_t* block, size_t size) {
-    block->size = size;
-    block->is_free = 0;
-    block->magic = MAGIC_NUMBER;
-
-    // Free list pointers are undefined in allocated blocks
-    // They may be overwritten by user data
-}
-```
-
-### Free Block Initialization
-
-```c
-static void initialize_free_block(block_t* block, size_t size) {
-    block->size = size;
-    block->is_free = 1;
-    block->magic = MAGIC_NUMBER;
-
-    // Initialize free list pointers to NULL
-    // They will be set by list management functions
-    block->prev_free = NULL;
-    block->next_free = NULL;
-}
-```
-
-### Block Integrity Verification
-
-```c
-typedef enum {
-    BLOCK_VALID,
-    BLOCK_CORRUPT_MAGIC,
-    BLOCK_INVALID_SIZE,
-    BLOCK_MISALIGNED,
-    BLOCK_INVALID_FREE_STATE
-} block_status_t;
-
-static block_status_t verify_block_integrity(block_t* block) {
-    // Check alignment
-    if (!validate_block_address(block)) {
-        return BLOCK_MISALIGNED;
-    }
-
-    // Check magic number
-    if (block->magic != MAGIC_NUMBER) {
-        return BLOCK_CORRUPT_MAGIC;
-    }
-
-    // Check size alignment
-    if (block->size % ALIGNMENT != 0) {
-        return BLOCK_INVALID_SIZE;
-    }
-
-    // Check free flag validity
-    if (block->is_free != 0 && block->is_free != 1) {
-        return BLOCK_INVALID_FREE_STATE;
-    }
-
-    return BLOCK_VALID;
-}
-```
-
-## Memory Layout Calculations
-
-Understanding the relationship between requested size, aligned size, and total memory footprint is crucial for allocator efficiency.
-
-### Total Memory Calculation
-
-For a user request of size s, the total memory consumed is:
-
-```
-Total Memory = HEADER_SIZE + align_size(s)
-```
-
-```c
-static size_t calculate_total_size(size_t requested_size) {
-    size_t aligned_user_size = align_size(requested_size);
-    return HEADER_SIZE + aligned_user_size;
-}
-```
-
-### Minimum Allocation Size
-
-Our allocator enforces a minimum allocation size to ensure free blocks can store list pointers:
-
-```c
-#define MIN_ALLOC_SIZE (sizeof(void*) * 2)  // Space for prev_free and next_free
-
-static size_t get_minimum_size(size_t requested_size) {
-    size_t aligned_size = align_size(requested_size);
-    return (aligned_size < MIN_ALLOC_SIZE) ? MIN_ALLOC_SIZE : aligned_size;
-}
-```
-
-### Block Splitting Calculations
-
-When splitting a free block, we must ensure both resulting blocks meet minimum size requirements:
-
-```c
-static bool can_split_block(block_t* block, size_t needed_size) {
-    size_t total_size = block->size;
-    size_t remaining_size = total_size - needed_size;
-
-    // Remaining space must accommodate header + minimum allocation
-    return remaining_size >= (HEADER_SIZE + MIN_ALLOC_SIZE);
-}
-
-static size_t calculate_split_remainder(block_t* block, size_t needed_size) {
-    if (!can_split_block(block, needed_size)) {
-        return 0;  // Cannot split
-    }
-
-    return block->size - needed_size;
-}
-```
-
-## Block Navigation and Adjacency
-
-Determining physical adjacency between blocks enables coalescing operations that reduce fragmentation.
-
-### Next Block Calculation
-
-```c
-static block_t* get_next_block(block_t* block) {
-    if (!block) return NULL;
-
-    // Next block starts after current block's header and data
-    char* next_addr = (char*)block + HEADER_SIZE + block->size;
-    return (block_t*)next_addr;
-}
-```
-
-### Previous Block Detection
-
-Finding the previous block requires additional metadata or heap traversal. We'll implement a boundary tag approach in later chapters. For now, we define the interface:
-
-```c
-static block_t* get_prev_block(block_t* block) {
-    // Implementation depends on boundary tag system
-    // Will be completed in Chapter 05 (Coalescing)
-    return NULL;  // Placeholder
-}
-```
-
-### Adjacency Testing
-
-```c
-static bool blocks_are_adjacent(block_t* first, block_t* second) {
-    if (!first || !second) return false;
-
-    block_t* expected_next = get_next_block(first);
-    return expected_next == second;
-}
-```
-
-## Performance Optimizations
-
-Block structure operations occur in the critical path of every allocation and must be highly optimized.
-
-### Compiler Optimization Hints
-
-```c
-// Mark frequently called functions for inlining
-#define FORCE_INLINE __attribute__((always_inline)) inline
-
-FORCE_INLINE size_t align_size_fast(size_t size) {
-    // Use compiler intrinsics when available
-    return (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
-}
-
-// Predict branch outcomes for better performance
-#define LIKELY(x)   __builtin_expect(!!(x), 1)
-#define UNLIKELY(x) __builtin_expect(!!(x), 0)
-
-static block_status_t verify_block_integrity_fast(block_t* block) {
-    // Most blocks are valid in well-behaved programs
-    if (LIKELY(block->magic == MAGIC_NUMBER)) {
-        if (LIKELY(block->is_free <= 1)) {
-            return BLOCK_VALID;
-        }
-        return BLOCK_INVALID_FREE_STATE;
-    }
-    return BLOCK_CORRUPT_MAGIC;
-}
-```
-
-### Memory Prefetching
-
-```c
-static void prefetch_next_block(block_t* block) {
-    if (block && block->size > 0) {
-        block_t* next = get_next_block(block);
-        __builtin_prefetch(next, 0, 1);  // Prefetch for read
-    }
-}
-```
-
-## Comprehensive Testing Framework
-
-Robust testing ensures our block structure implementation maintains invariants under all conditions.
-
-### Property-Based Testing
-
-```c
-#include <time.h>
-#include <stdlib.h>
-
-void test_alignment_properties(void) {
-    srand(time(NULL));
-
-    for (int i = 0; i < 10000; i++) {
-        size_t random_size = rand() % 10000 + 1;
-        size_t aligned = align_size(random_size);
-
-        // Property 1: Result is always aligned
-        assert(aligned % ALIGNMENT == 0);
-
-        // Property 2: Result is at least as large as input
-        assert(aligned >= random_size);
-
-        // Property 3: Result is minimal (within one alignment boundary)
-        assert(aligned < random_size + ALIGNMENT);
-    }
-}
-
-void test_pointer_conversion_properties(void) {
-    // Test round-trip conversion property
-    for (int i = 0; i < 1000; i++) {
-        size_t size = align_size(rand() % 1000 + 1);
-        block_t* block = aligned_alloc(ALIGNMENT, HEADER_SIZE + size);
-
-        initialize_allocated_block(block, size);
-
-        void* user_ptr = get_ptr_from_block(block);
-        block_t* recovered_block = get_block_from_ptr(user_ptr);
-
-        // Round-trip conversion must be exact
-        assert(recovered_block == block);
-
-        free(block);
-    }
-}
-```
-
-### Edge Case Testing
-
-```c
-void test_edge_cases(void) {
-    // Test zero size (implementation defined behavior)
-    size_t zero_aligned = align_size(0);
-    assert(zero_aligned == 0);
-
-    // Test maximum representable size
-    size_t max_size = SIZE_MAX - ALIGNMENT + 1;
-    size_t max_aligned = align_size(max_size);
-    assert(max_aligned == SIZE_MAX - (SIZE_MAX % ALIGNMENT));
-
-    // Test alignment boundary values
-    for (size_t i = 1; i <= ALIGNMENT * 2; i++) {
-        size_t aligned = align_size(i);
-        assert(aligned % ALIGNMENT == 0);
-    }
-}
-```
-
-## Summary
-
-This chapter established the concrete implementation of our block structure with mathematically sound alignment operations. Key achievements:
-
-1. **Robust Block Header**: 32-byte structure supporting both allocated and free states
-2. **Efficient Alignment**: Bit manipulation providing $O(1)$ alignment calculations
-3. **Address Arithmetic**: Precise pointer conversions maintaining alignment invariants
-4. **Integrity Checking**: Multiple validation layers detecting common corruption patterns
-5. **Performance Optimization**: Compiler hints and prefetching for critical path operations
-
-The block structure now provides a solid foundation for implementing allocation algorithms. In Chapter 03, we'll examine how to acquire memory from the kernel using our hybrid `sbrk()` and `mmap()` strategy.
+The first check rejects sizes so close to `SIZE_MAX` that adding the header and footer would wrap around to a small number. Without it, `malloc(SIZE_MAX)` would compute a tiny block size and succeed, and the caller would write far past its end.

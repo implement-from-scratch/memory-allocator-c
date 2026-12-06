@@ -1,305 +1,80 @@
-# Chapter 01: Memory Fundamentals and Architecture Design
+# Chapter 01: Memory Fundamentals
 
-The foundation of any memory allocator rests on understanding how programs interact with system memory and the mathematical constraints that govern efficient allocation. Before we write a single line of code, we need to establish the architectural principles that will guide our implementation.
+Every C program asks for memory with `malloc` and gives it back with `free`. This guide builds both, plus `calloc`, `realloc`, and the aligned variants, as a library that can replace the C library's allocator in any program. The finished allocator is about a thousand lines in `src/allocator.c`; each chapter explains one part of it.
 
-## Virtual Memory and the Process Address Space
+## Where heap memory comes from
 
-When your program calls `malloc(100)`, the request travels through multiple layers before physical RAM is allocated. Modern operating systems provide each process with a virtual address space, typically 48 bits on x86_64 systems, giving us $2^{48} = 256$ terabytes of addressable memory per process.
+A process sees its memory as one large range of addresses:
 
-The process address space follows a standard layout:
-
-```
-High Addresses (0x7FFFFFFFFFFF)
-+---------------------------+
-| Kernel Space              |  <- Not accessible to user programs
-+---------------------------+
-| Stack (grows downward)    |  <- Local variables, function calls
-|            |              |
-|            v              |
-+---------------------------+
-| Memory Mapping Segment    |  <- mmap(), shared libraries
-+---------------------------+
-| Heap (grows upward)       |  <- malloc(), our focus
-|            ^              |
-|            |              |
-+---------------------------+
-| BSS Segment               |  <- Uninitialized global variables
-+---------------------------+
-| Data Segment              |  <- Initialized global variables
-+---------------------------+
-| Text Segment              |  <- Program code (read-only)
-+---------------------------+
-Low Addresses (0x000000000000)
+```text
+high addresses
++----------------------+
+| stack                |  grows down
+|          |           |
+|          v           |
+|                      |
+|  mmap region         |  shared libraries, mmap() mappings
+|                      |
+|          ^           |
+|          |           |
+| heap                 |  grows up, to the "program break"
++----------------------+
+| .bss  .data  .text   |  globals and code
++----------------------+
+low addresses
 ```
 
-Our allocator will manage memory in two distinct regions:
+The kernel gives memory to a process in whole pages (usually 4096 bytes), through two system calls:
 
-1. **Heap Segment**: Traditional `sbrk()` managed memory growing upward from BSS
-2. **Memory Mapping Segment**: `mmap()` anonymous pages for large allocations
+- **`sbrk(n)`** moves the end of the heap, the **program break**, up by `n` bytes and returns the old end. The new bytes sit directly after the old ones, so a heap grown with `sbrk` is one contiguous range.
+- **`mmap`** maps a new region anywhere in the address space. Each call returns a separate region that can be unmapped on its own with `munmap`.
 
-## The Mathematics of Memory Alignment
+A system call costs far more than a function call, and the kernel deals only in pages. Programs want many small objects of arbitrary sizes. An allocator bridges the two: it gets large chunks from the kernel now and then, and carves them into the small pieces the program asks for.
 
-Memory alignment is not merely an optimization; it's a requirement for correctness on many architectures. When the CPU accesses memory, it operates most efficiently when addresses are aligned to natural boundaries.
+## What malloc has to do
 
-### Alignment Requirements
+The interface is small, and its contract is strict:
 
-For a data type of size n bytes, the address must be a multiple of n:
+- `malloc(n)` returns a pointer to at least `n` usable bytes, aligned for any type (16 bytes on x86-64 and arm64), or `NULL` with `errno` set to `ENOMEM`.
+- `free(p)` takes back a pointer that `malloc` returned. It is given no size, so the allocator must find the size itself.
+- Memory that is freed should be reused, so a program that allocates and frees in a loop does not grow forever.
+- Blocks may be freed in any order, by any thread.
 
-```
-address ≡ 0 (mod n)
-```
+Those last points are what make an allocator hard. Free blocks of mixed sizes end up scattered through the heap (**fragmentation**), and the allocator must find a good one quickly and merge neighbours back together.
 
-Common alignment requirements:
-- `char`: 1-byte alignment (no requirement)
-- `short`: 2-byte alignment
-- `int`: 4-byte alignment
-- `long`: 8-byte alignment
-- `double`: 8-byte alignment
+## The design of this allocator
 
-Our allocator enforces 16-byte alignment for all allocations, satisfying the strictest requirement of common data types and enabling SIMD instruction usage.
+```text
+one arena (from one sbrk or mmap call)
++----------+---------+---------+-----+---------+----------+
+| prologue | block 1 | block 2 | ... | block n | epilogue |
++----------+---------+---------+-----+---------+----------+
 
-### Alignment Calculation
-
-To align a size s to boundary a, we use the formula:
-
-```
-aligned_size = ⌈s/a⌉ × a
+free list: head --> [block 2] <--> [block 7] <--> [block 4] --> NULL
 ```
 
-The efficient bit manipulation implementation:
+- Memory comes in **arenas**. Small requests are served from arenas grown with `sbrk` (or `mmap` where `sbrk` is not available). Requests of 128 KiB or more get their own `mmap` mapping.
+- An arena is a sequence of **blocks**. Each block starts with a 32-byte header holding its size, and ends with a copy of the size (a **footer**).
+- Free blocks are linked into a doubly linked **free list**. `malloc` takes the first free block that is large enough (first fit) and splits off what it does not need.
+- `free` merges the block with free neighbours on both sides in constant time, using the footers to find the block before it.
+- One mutex protects all of it.
 
-```
-aligned_size = (s + a - 1) & ~(a - 1)
-```
+| Chapter | Topic | Code |
+| :--- | :--- | :--- |
+| 2 | block headers, footers, alignment | `include/allocator.h` |
+| 3 | arenas, `sbrk`, `mmap` | `sbrk_memory`, `init_arena`, `extend_heap_unsafe` |
+| 4 | `malloc`: first fit and splitting | `malloc_unsafe`, `find_free_block`, `split_block` |
+| 5 | `free`: coalescing | `free_unsafe`, `coalesce_blocks` |
+| 6 | placement policies | `find_free_block` and the alternatives |
+| 7 | detecting bad frees and corruption | `checked_block_unsafe`, `heap_consistency_check` |
+| 8 | `calloc`, `realloc`, `aligned_alloc` | the public functions |
+| 9 | thread safety | the global mutex, `pthread_atfork` |
+| 10 | per-thread caches | a design, not implemented here |
+| 11 | testing and measuring | `tests/allocator.c` |
 
-For 16-byte alignment where a = 16 = 2^4:
+## Replacing the system allocator
 
-```
-aligned_size = (s + 15) & ~15
-aligned_size = (s + 15) & 0xFFFFFFF0
-```
+The library defines functions named `malloc`, `free`, and the rest. A program linked against `build/libmemory-allocator.a`, or started with `LD_PRELOAD=build/libmemory-allocator.so`, calls these instead of the C library's. So does the C library itself: `printf`, `fopen`, and `strdup` all allocate. That has two consequences that come up again and again in this guide:
 
-### Example Alignment Calculations
-
-| Requested Size | Calculation | Aligned Size |
-|----------------|-------------|--------------|
-| 1 byte | (1 + 15) & 0xFFF0 = 16 & 0xFFF0 | 16 bytes |
-| 23 bytes | (23 + 15) & 0xFFF0 = 38 & 0xFFF0 | 32 bytes |
-| 64 bytes | (64 + 15) & 0xFFF0 = 79 & 0xFFF0 | 64 bytes |
-
-## Memory Acquisition Strategies
-
-The allocator must request memory from the kernel using system calls. The choice between `sbrk()` and `mmap()` involves fundamental tradeoffs in performance, fragmentation, and memory management complexity.
-
-### sbrk(): The Traditional Approach
-
-The `sbrk()` system call adjusts the program break, which marks the end of the data segment. Memory allocated via `sbrk()` is contiguous and forms the traditional heap:
-
-```c
-void* sbrk(intptr_t increment);
-```
-
-**Advantages**:
-- **Contiguous Memory**: All heap allocations are physically adjacent
-- **Low System Call Overhead**: Single call can provide memory for many allocations
-- **Automatic Return to System**: Memory automatically returns when program terminates
-- **Cache Locality**: Adjacent allocations have good spatial locality
-
-**Disadvantages**:
-- **Fragmentation Risk**: Cannot return memory to OS until all higher addresses are freed
-- **Size Limitations**: Constrained by available virtual address space in heap segment
-- **Thread Safety**: Global program break requires synchronization
-
-### mmap(): Anonymous Memory Mapping
-
-The `mmap()` system call creates anonymous memory mappings that exist independently of the traditional heap:
-
-```c
-void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset);
-```
-
-For anonymous allocations:
-```c
-void* ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-```
-
-**Advantages**:
-- **Immediate Return**: Memory returns to system immediately upon `munmap()`
-- **No Fragmentation**: Each allocation is independent
-- **Large Allocation Support**: Can allocate memory limited only by virtual address space
-- **Memory Protection**: Can set per-page protection attributes
-
-**Disadvantages**:
-- **System Call Overhead**: Each allocation requires kernel interaction
-- **Address Space Fragmentation**: Mappings scattered throughout virtual address space
-- **Minimum Size**: Page-aligned allocations (typically 4KB minimum)
-
-### Hybrid Strategy: The Best of Both Worlds
-
-Our allocator employs a hybrid approach that leverages the strengths of both mechanisms:
-
-```
-Memory Source = {
-    sbrk()  if size < 128 KB
-    mmap()  if size ≥ 128 KB
-}
-```
-
-**Rationale for 128KB Threshold**:
-- **Page Alignment**: 128KB = 32 pages (assuming 4KB pages), well-suited for `mmap()`
-- **Overhead Amortization**: System call overhead becomes negligible for large allocations
-- **Fragmentation Mitigation**: Large allocations won't prevent smaller heap memory from returning to OS
-- **Cache Behavior**: Large allocations likely to exhibit poor cache locality regardless of placement
-
-## Block Management Architecture
-
-Every allocation requires metadata to track its size, status, and relationships with other blocks. Our design uses a header-based approach where metadata precedes user data.
-
-### Block Header Structure
-
-Each allocated block begins with a 16-byte header:
-
-```c
-typedef struct block {
-    size_t size;           // Size of user data area (excluding header)
-    uint32_t is_free;      // 0 = allocated, 1 = free
-    uint32_t magic;        // Magic number for corruption detection (0xDEADBEEF)
-
-    // Free blocks extend with additional fields:
-    struct block* prev_free;  // Previous block in free list
-    struct block* next_free;  // Next block in free list
-} block_t;
-```
-
-### Memory Layout Visualization
-
-```
-Allocated Block:
-+------------------+ <- Returned to user
-| User Data        |
-| (size bytes)     |
-+------------------+ <- Header address + sizeof(block_t)
-| next_free (8B)   |    ^
-| prev_free (8B)   |    | Only present in
-+------------------+    | free blocks
-| magic (4B)       |    |
-| is_free (4B)     |    |
-| size (8B)        |    v
-+------------------+ <- Header address (16-byte aligned)
-
-Free Block:
-+------------------+
-| Unused Data      |
-| (size bytes)     |
-+------------------+ <- Header address + sizeof(block_t) + 16
-| next_free (8B)   |
-| prev_free (8B)   |
-+------------------+ <- Header address + sizeof(block_t)
-| magic (4B)       |
-| is_free (4B)     |
-| size (8B)        |
-+------------------+ <- Header address (16-byte aligned)
-```
-
-### Address Calculation
-
-For a block header at address h, the user data begins at:
-
-```
-user_ptr = h + sizeof(block_t)
-```
-
-Given a user pointer p, we recover the header:
-
-```
-header_ptr = p - sizeof(block_t)
-```
-
-### Free List Management
-
-Free blocks form a doubly-linked list to enable constant-time insertion and removal:
-
-```
-Free List Structure:
-+--------+     +--------+     +--------+     +--------+
-| Block1 | <-> | Block2 | <-> | Block3 | <-> | Block4 |
-|  32B   |     |  64B   |     |  16B   |     | 128B   |
-+--------+     +--------+     +--------+     +--------+
-     ^                                            ^
-     |                                            |
-free_head                                    (NULL)
-```
-
-## Error Detection and Heap Integrity
-
-Memory corruption bugs are among the most challenging to debug in systems programming. Our allocator incorporates multiple layers of protection:
-
-### Magic Number Protection
-
-Each block header contains a magic number `0xDEADBEEF`. Buffer overflows that write past the end of an allocation will corrupt the magic number of the subsequent block, enabling detection during the next allocation or free operation.
-
-### Double-Free Detection
-
-The `is_free` flag in each header enables detection of double-free attempts:
-
-```c
-if (block->is_free) {
-    fprintf(stderr, "Double free detected at %p\n", ptr);
-    abort();
-}
-```
-
-### Boundary Validation
-
-Before freeing a pointer, we verify it falls within the range of memory we've allocated:
-
-```c
-bool is_valid_pointer(void* ptr) {
-    return (ptr >= heap_start && ptr < heap_end) ||
-           is_mmap_allocation(ptr);
-}
-```
-
-## Performance Considerations
-
-The allocator's performance characteristics depend on fundamental algorithmic choices:
-
-### Time Complexity Analysis
-
-| Operation | Average Case | Worst Case | Determining Factor |
-|-----------|--------------|------------|--------------------|
-| malloc() | $O(1)$ | $O(n)$ | Free list traversal |
-| free() | $O(1)$ | $O(1)$ | Direct header access |
-| coalesce() | $O(1)$ | $O(1)$ | Fixed number of neighbors |
-
-### Space Overhead
-
-For an allocation of size s, the total memory footprint is:
-
-```
-Total Memory = sizeof(block_t) + align_16(s)
-```
-
-The overhead percentage:
-
-```
-Overhead = (sizeof(block_t) / (sizeof(block_t) + align_16(s))) × 100%
-```
-
-For small allocations, overhead dominates:
-- 8-byte allocation: 16/(16 + 16) = 50% overhead
-- 64-byte allocation: 16/(16 + 64) = 20% overhead  
-- 1KB allocation: 16/(16 + 1024) ≈ 1.5% overhead
-
-## Architecture Summary
-
-Our memory allocator implements these core architectural decisions:
-
-1. **Hybrid Memory Sourcing**: `sbrk()` for allocations under 128KB, `mmap()` for larger requests
-2. **16-Byte Alignment**: Satisfies all common data type requirements
-3. **Header-Based Metadata**: 16-byte headers with size, flags, and magic numbers
-4. **Doubly-Linked Free Lists**: Constant-time insertion and removal
-5. **Immediate Coalescing**: Merge adjacent free blocks to reduce fragmentation
-6. **Multiple Error Detection**: Magic numbers, double-free detection, boundary validation
-
-This foundation provides the mathematical rigor and architectural clarity necessary for building a production-quality allocator.
+- The allocator must never call `malloc`, directly or through a library function such as `printf`, while it holds its lock. It would call itself and deadlock (chapter 9).
+- It is compiled with `-fno-builtin`. Otherwise the compiler, which knows what `malloc` and `memset` mean, may "optimize" `malloc` followed by `memset` into a call to `calloc`, which in this library calls `malloc` and `memset`.

@@ -1,318 +1,50 @@
-# Chapter 11: Performance Analysis and Production Readiness
+# Chapter 11: Testing and Measuring
 
-Before deploying a memory allocator in production, we must validate its performance characteristics, test under realistic workloads, and ensure it meets production reliability standards. This chapter covers benchmarking methodologies, memory pressure testing, fragmentation analysis, and deployment considerations.
+An allocator is shared by everything in a process, so a bug in it shows up as a bug anywhere. This chapter covers how this one is tested, and what it would take to know whether it is fast.
 
-## Comprehensive Benchmarking
+## The test program
 
-Benchmarking measures allocator performance across different workload patterns. We need quantitative metrics to compare against standard allocators and validate optimization effectiveness.
+`tests/allocator.c` is one program with 21 tests, linked against the static library, so its `malloc` and `free`, and those the C library makes on its behalf, all go through this allocator. After every test it runs `heap_consistency_check` (chapter 7), so a bookkeeping error is caught by the test that caused it, not by a later one.
 
-### Benchmark Metrics
+| Area | Tests |
+| :--- | :--- |
+| the basics | allocation, `malloc(0)`, large allocations, alignment of every returned pointer |
+| the standard interface | `calloc` zeroing and overflow, `realloc` moving, growing in place, and shrinking, `aligned_alloc`, `malloc_usable_size` |
+| heap structure | free list management, splitting, coalescing of both neighbours, which source (arena or own mapping) serves which size |
+| errors | double free and a corrupted header must abort (checked in a child process), `free(NULL)` |
+| stress | eight threads with mixed sizes and per-thread byte patterns, a fragmentation pattern, extreme sizes such as `SIZE_MAX`, memory pressure |
 
-Key performance metrics include allocation throughput, latency distribution, memory overhead, and fragmentation rates. We measure these under various allocation patterns to understand behavior across use cases.
-
-```c
-typedef struct benchmark_metrics {
-    double allocations_per_second;
-    double avg_allocation_time_ns;
-    double p50_latency_ns;
-    double p99_latency_ns;
-    double memory_overhead_percent;
-    double fragmentation_percent;
-    size_t peak_memory_usage;
-} benchmark_metrics_t;
-
-benchmark_metrics_t run_benchmark_suite(void) {
-    benchmark_metrics_t metrics = {0};
-    
-    /* Sequential allocation pattern */
-    metrics = measure_sequential_allocation(100000);
-    
-    /* Random size allocation pattern */
-    benchmark_metrics_t random = measure_random_allocation(100000);
-    combine_metrics(&metrics, &random);
-    
-    /* Mixed allocation/deallocation pattern */
-    benchmark_metrics_t mixed = measure_mixed_pattern(100000);
-    combine_metrics(&metrics, &mixed);
-    
-    return metrics;
-}
+```bash
+make test        # build the library and run the tests
+make sanitize    # the same under UndefinedBehaviorSanitizer
+make valgrind    # the same under valgrind
 ```
 
-### Workload Patterns
+## Tools that need care
 
-Real applications exhibit different allocation patterns. We test sequential allocations, random sizes, bursty patterns, and long-lived allocations to understand allocator behavior:
+**AddressSanitizer cannot be used.** ASan works by replacing `malloc` and `free` with its own versions that track every allocation. This project's whole point is to replace them, so the two would fight over the same symbols. `make sanitize` uses only UBSan, which checks for undefined behavior such as integer overflow and misaligned access without touching allocation.
 
-```c
-void benchmark_sequential_pattern(int iterations) {
-    void* ptrs[iterations];
-    
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    
-    for (int i = 0; i < iterations; i++) {
-        ptrs[i] = malloc(64);
-    }
-    
-    for (int i = 0; i < iterations; i++) {
-        free(ptrs[i]);
-    }
-    
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    /* Calculate throughput */
-}
+**valgrind needs a flag.** valgrind also replaces `malloc` by default, which would test valgrind's allocator instead of this one. `make valgrind` passes `--soname-synonyms=somalloc=nouserintercepts`, which tells valgrind to leave the program's own `malloc` alone. valgrind still checks every memory access, including the allocator's own reads and writes of headers.
 
-void benchmark_random_pattern(int iterations) {
-    void* ptrs[iterations];
-    
-    for (int i = 0; i < iterations; i++) {
-        size_t size = 16 + (rand() % 1024);
-        ptrs[i] = malloc(size);
-    }
-    
-    /* Random deallocation order */
-    shuffle_array(ptrs, iterations);
-    for (int i = 0; i < iterations; i++) {
-        free(ptrs[i]);
-    }
-}
-```
+**The memory pressure test** lowers the process's address-space limit with `setrlimit(RLIMIT_AS)` to 100 MB and checks that a 200 MB request fails cleanly with `NULL`. valgrind needs more address space than that for itself, so the test is skipped when `ALLOCATOR_TEST_NO_RLIMIT` is set, which `make valgrind` does.
 
-## Memory Pressure Testing
+## Measuring speed
 
-Production systems face memory pressure from competing processes and limited resources. We test allocator behavior under constrained memory conditions.
+The suite includes a timing test that allocates and frees a thousand blocks and prints the rate. It runs in a few milliseconds and is a smoke test, not a benchmark: one run, one size pattern, one thread.
 
-### Pressure Scenarios
+A real comparison needs more care:
 
-Memory pressure testing simulates low-memory conditions, allocation failures, and recovery behavior. We verify the allocator handles these gracefully without corruption:
+- **Realistic workloads.** Allocators behave very differently on different patterns. Common benchmarks include `larson` (server-like, cross-thread frees), `cache-scratch` (false sharing), and replaying the allocation trace of a real program.
+- **Several threads.** The global lock (chapter 9) is invisible with one thread and dominant with eight.
+- **Memory, not only time.** Peak resident memory shows fragmentation; `allocator_stats` reports the free share of the heap from the inside (chapter 6).
+- **Against a baseline.** Run the same program with `LD_PRELOAD=build/libmemory-allocator.so` and without it, and compare with glibc, jemalloc, and mimalloc.
 
-```c
-void test_memory_pressure(void) {
-    /* Limit available memory using setrlimit */
-    struct rlimit rlim;
-    getrlimit(RLIMIT_AS, &rlim);
-    rlim.rlim_cur = 100 * 1024 * 1024;  /* 100MB limit */
-    setrlimit(RLIMIT_AS, &rlim);
-    
-    /* Attempt allocations until failure */
-    void* ptrs[1000];
-    int success_count = 0;
-    
-    for (int i = 0; i < 1000; i++) {
-        ptrs[i] = malloc(1024 * 1024);  /* 1MB allocations */
-        if (!ptrs[i]) {
-            break;
-        }
-        success_count++;
-    }
-    
-    /* Verify graceful failure */
-    assert(success_count > 0);
-    assert(ptrs[success_count] == NULL);
-    
-    /* Clean up */
-    for (int i = 0; i < success_count; i++) {
-        free(ptrs[i]);
-    }
-}
-```
+Expect this allocator to be competitive on single-threaded workloads with moderate numbers of free blocks, and to fall behind as threads are added or as the free list grows long, because of the single lock and the linear first-fit search. Chapters 6 and 10 describe the standard fixes for each.
 
-## Fragmentation Analysis
+## What production allocators add
 
-Fragmentation reduces usable memory even when total free memory appears sufficient. We measure fragmentation and validate coalescing effectiveness.
-
-### Fragmentation Metrics
-
-We calculate external fragmentation as the difference between total free memory and the largest contiguous free block:
-
-```c
-double calculate_fragmentation(void) {
-    pthread_mutex_lock(&heap.heap_mutex);
-    
-    size_t total_free = heap.total_free;
-    size_t largest_free = find_largest_free_block();
-    
-    pthread_mutex_unlock(&heap.heap_mutex);
-    
-    if (total_free == 0) {
-        return 0.0;
-    }
-    
-    return ((double)(total_free - largest_free) / total_free) * 100.0;
-}
-
-void analyze_fragmentation_over_time(void) {
-    const int measurements = 100;
-    double fragmentation[measurements];
-    
-    for (int i = 0; i < measurements; i++) {
-        /* Run allocation workload */
-        run_workload_cycle();
-        
-        /* Measure fragmentation */
-        fragmentation[i] = calculate_fragmentation();
-    }
-    
-    /* Analyze fragmentation trend */
-    double avg_fragmentation = calculate_average(fragmentation, measurements);
-    double max_fragmentation = find_maximum(fragmentation, measurements);
-    
-    printf("Average fragmentation: %.2f%%\n", avg_fragmentation);
-    printf("Peak fragmentation: %.2f%%\n", max_fragmentation);
-}
-```
-
-## Production Deployment Considerations
-
-Production allocators require monitoring, configuration tuning, and integration with system observability tools.
-
-### Configuration Tuning
-
-Optimal allocator parameters depend on application characteristics. We provide tunable parameters for different workloads:
-
-```c
-typedef struct allocator_config {
-    size_t mmap_threshold;
-    size_t heap_extension_size;
-    size_t cache_fill_threshold;
-    size_t cache_flush_threshold;
-    bool enable_thread_cache;
-    bool enable_aggressive_coalescing;
-} allocator_config_t;
-
-void configure_for_workload(allocator_config_t* config, 
-                            workload_profile_t* profile) {
-    if (profile->avg_allocation_size < 128) {
-        config->mmap_threshold = 64 * 1024;  /* Lower threshold */
-        config->enable_thread_cache = true;
-    }
-    
-    if (profile->allocation_rate > 1000000) {
-        config->cache_fill_threshold = 16;
-        config->cache_flush_threshold = 64;
-    }
-    
-    if (profile->fragmentation_concern) {
-        config->enable_aggressive_coalescing = true;
-    }
-}
-```
-
-### Monitoring and Observability
-
-Production systems need visibility into allocator behavior. We provide statistics and metrics for monitoring:
-
-```c
-typedef struct allocator_stats {
-    size_t total_allocations;
-    size_t total_frees;
-    size_t current_allocated;
-    size_t peak_allocated;
-    size_t total_memory_mapped;
-    double avg_allocation_size;
-    double fragmentation_percent;
-    size_t cache_hit_rate;
-} allocator_stats_t;
-
-allocator_stats_t get_allocator_statistics(void) {
-    allocator_stats_t stats = {0};
-    
-    pthread_mutex_lock(&heap.heap_mutex);
-    
-    stats.total_allocations = heap.allocation_count;
-    stats.current_allocated = heap.total_allocated;
-    stats.peak_allocated = heap.peak_allocated;
-    stats.fragmentation_percent = calculate_fragmentation();
-    
-    if (heap.allocation_count > 0) {
-        stats.avg_allocation_size = 
-            (double)heap.total_allocated / heap.allocation_count;
-    }
-    
-    pthread_mutex_unlock(&heap.heap_mutex);
-    
-    return stats;
-}
-
-void print_allocator_statistics(void) {
-    allocator_stats_t stats = get_allocator_statistics();
-    
-    printf("=== Allocator Statistics ===\n");
-    printf("Total Allocations: %zu\n", stats.total_allocations);
-    printf("Current Allocated: %zu bytes\n", stats.current_allocated);
-    printf("Peak Allocated: %zu bytes\n", stats.peak_allocated);
-    printf("Fragmentation: %.2f%%\n", stats.fragmentation_percent);
-    printf("Average Allocation Size: %.2f bytes\n", stats.avg_allocation_size);
-    printf("============================\n");
-}
-```
-
-### Integration with System Tools
-
-Production allocators integrate with system monitoring and debugging tools:
-
-```c
-void export_prometheus_metrics(void) {
-    allocator_stats_t stats = get_allocator_statistics();
-    
-    printf("allocator_allocations_total %zu\n", stats.total_allocations);
-    printf("allocator_memory_allocated_bytes %zu\n", stats.current_allocated);
-    printf("allocator_fragmentation_percent %.2f\n", stats.fragmentation_percent);
-}
-
-void dump_heap_for_debugger(void) {
-    /* Export heap state for GDB or other debuggers */
-    printf("Heap Start: %p\n", heap.heap_start);
-    printf("Heap End: %p\n", heap.heap_end);
-    printf("Free List Head: %p\n", heap.free_head);
-    
-    /* Walk heap and print block information */
-    block_t* current = (block_t*)heap.heap_start;
-    int block_num = 0;
-    
-    while ((char*)current < (char*)heap.heap_end && block_num < 100) {
-        printf("Block %d: %p, size=%zu, free=%d\n",
-               block_num, current, current->size, current->is_free);
-        current = get_next_block(current);
-        block_num++;
-    }
-}
-```
-
-## Performance Comparison
-
-We compare our allocator against standard implementations to validate performance:
-
-```c
-void compare_with_standard_allocators(void) {
-    const int iterations = 100000;
-    
-    /* Test our allocator */
-    benchmark_metrics_t our_allocator = benchmark_allocator(
-        malloc_our, free_our, iterations);
-    
-    /* Test system malloc */
-    benchmark_metrics_t system_malloc = benchmark_allocator(
-        malloc, free, iterations);
-    
-    printf("Our Allocator: %.2f allocs/sec\n", 
-           our_allocator.allocations_per_second);
-    printf("System Malloc: %.2f allocs/sec\n", 
-           system_malloc.allocations_per_second);
-    printf("Speedup: %.2fx\n", 
-           our_allocator.allocations_per_second / 
-           system_malloc.allocations_per_second);
-}
-```
-
-## Summary
-
-This chapter covered production readiness for memory allocators:
-
-1. **Benchmarking**: Comprehensive performance measurement across workload patterns
-2. **Memory Pressure Testing**: Validation under constrained memory conditions
-3. **Fragmentation Analysis**: Measurement and monitoring of memory fragmentation
-4. **Production Deployment**: Configuration tuning and observability integration
-5. **Performance Comparison**: Validation against standard allocator implementations
-
-A production-ready allocator requires thorough testing, monitoring capabilities, and careful configuration tuning to match application requirements. The allocator we've built provides these capabilities while maintaining correctness and performance.
+- **Size classes and segregated lists** for constant-time small allocations (chapter 6).
+- **Thread caches and per-thread arenas** to avoid lock contention (chapter 10).
+- **Returning memory** to the kernel with `madvise(MADV_DONTNEED)` or `munmap` when free space at the top of a heap, or a whole free page in the middle, stays unused (chapter 3).
+- **Hardening** against heap exploits: encrypted free-list pointers, randomized placement, guard pages, and checks such as glibc's tcache double-free key.
+- **Debugging modes** that fill freed memory with a pattern and put guard bytes after every block, as [slab-allocator-c](https://github.com/implement-from-scratch/slab-allocator-c) shows.

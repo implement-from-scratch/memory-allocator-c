@@ -50,7 +50,7 @@ SHARED_LIB := $(BUILD_DIR)/lib$(PROJECT_NAME).so
 SHARED_FLAGS := -shared -Wl,-soname,lib$(PROJECT_NAME).so
 endif
 
-.PHONY: all build test test-one check format format-check lint sanitize valgrind coverage docker-check \
+.PHONY: all build test test-one check docs-check format format-check lint sanitize valgrind coverage docker-check \
 	clean help
 
 all: build
@@ -79,7 +79,7 @@ test: $(TEST_BINS)
 test-one: $(BUILD_DIR)/test_$(T)
 	./$(BUILD_DIR)/test_$(T)
 
-check: format-check lint test
+check: format-check lint docs-check test
 
 format:
 	clang-format -i $(FORMAT_FILES)
@@ -90,6 +90,10 @@ format-check:
 lint:
 	cppcheck --enable=warning,performance,portability --error-exitcode=1 --inline-suppr \
 		--suppress=missingIncludeSystem -D_DEFAULT_SOURCE -I$(INCLUDE_DIR) $(SRC_DIR) $(TEST_DIR)
+
+# Code quoted in docs/ must match the source (see the script for the rules).
+docs-check:
+	python3 scripts/check_doc_snippets.py
 
 sanitize:
 	$(MAKE) clean
@@ -125,7 +129,8 @@ help:
 	@echo "build             Build static and shared libraries in build/"
 	@echo "test              Build and run every tests/*.c program"
 	@echo "test-one T=name   Run build/test_<name> only"
-	@echo "check             format-check + lint + test"
+	@echo "check             format-check + lint + docs-check + test"
+	@echo "docs-check        Code quoted in docs/ matches the source"
 	@echo "sanitize          Run tests under UBSan"
 	@echo "valgrind          Run tests under valgrind"
 	@echo "docker-check      Run check and sanitize in the Dockerfile's image"

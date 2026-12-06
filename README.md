@@ -82,6 +82,7 @@ make test-one T=allocator   # run one test program
 make check                  # format-check, cppcheck, and tests
 make sanitize               # tests under UBSan
 make valgrind               # tests under valgrind (Linux)
+make docker-check           # check and sanitize inside the Dockerfile's image (Linux, CI tools)
 make coverage               # build with --coverage and write .gcov files
 make DEBUG=1 test           # build with -O0 -g3
 ```

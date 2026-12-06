@@ -1,40 +1,30 @@
-#!/bin/bash
+#!/bin/sh
+# Install the tools that `make check` uses, at the versions CI uses, and
+# install the pre-commit hook. Alternatively, use the Dockerfile
+# (`make docker-check`, or open the repository in a dev container).
+set -eu
 
-echo "Setting up development environment..."
+case "$(uname -s)" in
+    Linux)
+        sudo apt-get update
+        sudo apt-get install -y build-essential clang cppcheck valgrind pipx
+        ;;
+    Darwin)
+        # valgrind does not run on recent macOS; use the Dockerfile for it.
+        brew install cppcheck pipx
+        ;;
+    *)
+        echo "Unsupported system: $(uname -s)" >&2
+        exit 1
+        ;;
+esac
 
-# Detect OS
-if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    echo "Installing dependencies for Linux..."
-    sudo apt-get update
-    sudo apt-get install -y \
-        build-essential \
-        cmake \
-        clang \
-        clang-format \
-        clang-tidy \
-        cppcheck \
-        valgrind \
-        lcov \
-        bear
-elif [[ "$OSTYPE" == "darwin"* ]]; then
-    echo "Installing dependencies for macOS..."
-    brew install cmake clang-format llvm cppcheck
-fi
+# The same clang-format version as CI, so formatting never differs.
+pipx install --force clang-format==18.1.8
 
-# Install Rust (if needed)
-if ! command -v rustc &> /dev/null; then
-    echo "Installing Rust..."
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-fi
-
-# Install pre-commit hooks
-if [ -f ".git/hooks/pre-commit" ]; then
-    echo "Pre-commit hook already exists"
-else
-    echo "Installing pre-commit hook..."
-    mkdir -p .git/hooks
-    cp scripts/pre-commit .git/hooks/
+if [ -d .git ]; then
+    cp scripts/pre-commit .git/hooks/pre-commit
     chmod +x .git/hooks/pre-commit
+    echo "Installed the pre-commit hook (runs format-check, lint, build, test)."
 fi
-
-echo "Setup complete!"
+echo "Setup complete."

@@ -11,23 +11,23 @@ The process address space follows a standard layout:
 ```
 High Addresses (0x7FFFFFFFFFFF)
 +---------------------------+
-| Kernel Space             |  <- Not accessible to user programs
+| Kernel Space              |  <- Not accessible to user programs
 +---------------------------+
-| Stack (grows downward)   |  <- Local variables, function calls
-|            |             |
-|            v             |
+| Stack (grows downward)    |  <- Local variables, function calls
+|            |              |
+|            v              |
 +---------------------------+
-| Memory Mapping Segment   |  <- mmap(), shared libraries
+| Memory Mapping Segment    |  <- mmap(), shared libraries
 +---------------------------+
-| Heap (grows upward)      |  <- malloc(), our focus
-|            ^             |
-|            |             |
+| Heap (grows upward)       |  <- malloc(), our focus
+|            ^              |
+|            |              |
 +---------------------------+
-| BSS Segment              |  <- Uninitialized global variables
+| BSS Segment               |  <- Uninitialized global variables
 +---------------------------+
-| Data Segment             |  <- Initialized global variables
+| Data Segment              |  <- Initialized global variables
 +---------------------------+
-| Text Segment             |  <- Program code (read-only)
+| Text Segment              |  <- Program code (read-only)
 +---------------------------+
 Low Addresses (0x000000000000)
 ```

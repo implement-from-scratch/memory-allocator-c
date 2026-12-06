@@ -440,8 +440,8 @@ void *thread_allocation_test(void *arg)
         /* Free some blocks early so that threads reuse each other's space. */
         if (i % 3 == 2) {
             int victim = i - 1;
-            if (!verify_pattern(data->allocations[victim], sizes[victim],
-                                (unsigned char)data->thread_id)) {
+            if (!verify_pattern(
+                    data->allocations[victim], sizes[victim], (unsigned char)data->thread_id)) {
                 ok = false;
             }
             free(data->allocations[victim]);
@@ -725,7 +725,8 @@ void test_aligned_allocation(void)
     ASSERT_TEST((uintptr_t)ptr % 64 == 0, "posix_memalign result misaligned");
     free(ptr);
     ASSERT_TEST(posix_memalign(&ptr, 24, 200) == EINVAL, "Non power of two alignment accepted");
-    ASSERT_TEST(aligned_alloc(3, 16) == NULL, "aligned_alloc accepted alignment 3");
+    volatile size_t bad_alignment = 3; /* volatile: clang rejects a constant 3 */
+    ASSERT_TEST(aligned_alloc(bad_alignment, 16) == NULL, "aligned_alloc accepted alignment 3");
     ASSERT_TEST(heap_consistency_check(), "Heap inconsistent after aligned allocations");
 
     TEST_PASS();
@@ -770,13 +771,13 @@ void run_all_tests(void)
     }
     printf("Allocator initialized successfully.\n");
 
-#define RUN(test)                                                        \
-    do {                                                                 \
-        test();                                                          \
-        if (!heap_consistency_check()) {                                 \
-            printf("FAIL: heap inconsistent after %s\n", #test);          \
-            tests_failed++;                                              \
-        }                                                                \
+#define RUN(test)                                                \
+    do {                                                         \
+        test();                                                  \
+        if (!heap_consistency_check()) {                         \
+            printf("FAIL: heap inconsistent after %s\n", #test); \
+            tests_failed++;                                      \
+        }                                                        \
     } while (0)
 
     /* Basic functionality tests */

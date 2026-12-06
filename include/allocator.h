@@ -22,10 +22,10 @@
 
 /* Configuration Constants */
 #define ALIGNMENT 16
-#define MAGIC_NUMBER 0xDEADBEEF      /* Header of a block inside an arena */
-#define MMAP_MAGIC 0xFEEDFACE        /* Header of a block with its own mapping */
-#define MMAP_THRESHOLD ((size_t)(128 * 1024)) /* 128KB threshold for mmap vs arena */
-#define MIN_ALLOC_SIZE (sizeof(void *) * 2)   /* Minimum usable size of a block */
+#define MAGIC_NUMBER 0xDEADBEEF                /* Header of a block inside an arena */
+#define MMAP_MAGIC 0xFEEDFACE                  /* Header of a block with its own mapping */
+#define MMAP_THRESHOLD ((size_t)(128 * 1024))  /* 128KB threshold for mmap vs arena */
+#define MIN_ALLOC_SIZE (sizeof(void *) * 2)    /* Minimum usable size of a block */
 #define ARENA_CHUNK_SIZE ((size_t)(64 * 1024)) /* Smallest amount to grow an arena by */
 
 /* Alignment Macros */
@@ -127,10 +127,13 @@ int allocator_init(void);
 void allocator_cleanup(void);
 void allocator_stats(void);
 
-/* Address Conversion */
+/* Address Conversion
+ * The header sits just before the user pointer. The arithmetic goes through
+ * uintptr_t because, to the compiler, the header is outside the object that
+ * malloc returned, and pointer arithmetic would look out of bounds. */
 static inline block_t *get_block_from_ptr(void *ptr)
 {
-    return ptr ? (block_t *)((char *)ptr - sizeof(block_t)) : NULL;
+    return ptr ? (block_t *)((uintptr_t)ptr - sizeof(block_t)) : NULL;
 }
 
 static inline void *get_ptr_from_block(block_t *block)

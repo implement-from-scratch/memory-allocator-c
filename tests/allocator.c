@@ -16,10 +16,12 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -294,19 +296,47 @@ void test_block_splitting(void)
 }
 
 /* Error Detection Tests */
+/* Run fn in a child process and report whether the child died with SIGABRT. */
+static bool child_aborts(void (*fn)(void))
+{
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+        return false;
+    }
+    if (pid == 0) {
+        /* Silence the allocator's diagnostic in the child. */
+        if (freopen("/dev/null", "w", stderr) == NULL) {
+            _exit(2);
+        }
+        fn();
+        _exit(0); /* Reaching here means the error was not detected. */
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) {
+        return false;
+    }
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+}
+
+static void do_double_free(void)
+{
+    void *ptr = malloc(64);
+    free(ptr);
+    free(ptr);
+}
+
+static void do_corrupt_free(void)
+{
+    void *ptr = malloc(64);
+    get_block_from_ptr(ptr)->magic = 0xDEADC0DE;
+    free(ptr);
+}
+
 void test_double_free_detection(void)
 {
     TEST_START("double free detection");
-
-    void *ptr = malloc(64);
-    ASSERT_TEST(ptr != NULL, "Allocation failed");
-
-    free(ptr);
-
-    /* Attempt double free - should be detected and program should abort */
-    /* We can't actually test this without forking, so we skip the actual double free */
-    printf("(Double free detection requires manual testing) ");
-
+    ASSERT_TEST(child_aborts(do_double_free), "Double free did not abort");
     TEST_PASS();
 }
 
@@ -314,21 +344,12 @@ void test_invalid_pointer_detection(void)
 {
     TEST_START("invalid pointer detection");
 
-    /* Test freeing obviously invalid pointers */
-    free(NULL); /* Should be safe */
+    /* free(NULL) must be a no-op. */
+    free(NULL);
 
-    /* Test freeing stack pointer (should be detected as invalid) */
-    int stack_var = 42;
-    /* free(&stack_var); - Would be detected but causes abort */
+    /* Freeing a block whose header magic was overwritten must abort. */
+    ASSERT_TEST(child_aborts(do_corrupt_free), "Free of corrupted block did not abort");
 
-    /* Test freeing unaligned pointer */
-    void *ptr = malloc(64);
-    ASSERT_TEST(ptr != NULL, "Allocation failed");
-
-    char *unaligned = (char *)ptr + 1;
-    /* free(unaligned); - Would be detected but causes abort */
-
-    free(ptr);
     TEST_PASS();
 }
 

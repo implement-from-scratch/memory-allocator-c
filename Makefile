@@ -1,264 +1,117 @@
-# Memory Allocator - Simplified Build System
-PROJECT_NAME = memory-allocator
-VERSION = 1.0.0
-BUILD_DIR = build
-SRC_DIR = src
-INCLUDE_DIR = include
-TEST_DIR = tests
+# Memory Allocator build
+PROJECT_NAME := memory-allocator
+BUILD_DIR := build
+SRC_DIR := src
+INCLUDE_DIR := include
+TEST_DIR := tests
 
-# Platform Detection
 UNAME_S := $(shell uname -s)
+
+CC ?= gcc
+# CFLAGS and LDFLAGS are for the user (make CFLAGS="-O0 -g"). Required flags
+# live in ALL_CFLAGS so that overriding CFLAGS does not drop them.
+CFLAGS ?= -O2
+LDFLAGS ?=
+# _DEFAULT_SOURCE exposes sbrk, MAP_ANONYMOUS, and other POSIX/BSD names
+# that strict -std=c11 hides on glibc.
+ALL_CFLAGS := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I$(INCLUDE_DIR) $(CFLAGS)
+ALL_LDFLAGS := $(LDFLAGS)
+LIBS := -lpthread
+
+# DEBUG=1 builds without optimization and with full debug info.
+ifeq ($(DEBUG),1)
+ALL_CFLAGS += -g3 -O0 -DDEBUG -fno-omit-frame-pointer
+endif
+
+# SANITIZE=1 builds with UBSan. AddressSanitizer and ThreadSanitizer cannot be
+# used here: they replace malloc and free, which is what this project does.
+ifeq ($(SANITIZE),1)
+ALL_CFLAGS += -g -fno-omit-frame-pointer -fsanitize=undefined -fno-sanitize-recover=all
+ALL_LDFLAGS += -fsanitize=undefined
+endif
+
+SOURCES := $(wildcard $(SRC_DIR)/*.c)
+HEADERS := $(wildcard $(INCLUDE_DIR)/*.h)
+OBJECTS := $(SOURCES:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o)
+TEST_SOURCES := $(wildcard $(TEST_DIR)/*.c)
+TEST_BINS := $(TEST_SOURCES:$(TEST_DIR)/%.c=$(BUILD_DIR)/test_%)
+FORMAT_FILES := $(SOURCES) $(HEADERS) $(TEST_SOURCES)
+
+STATIC_LIB := $(BUILD_DIR)/lib$(PROJECT_NAME).a
 ifeq ($(UNAME_S),Darwin)
-    PLATFORM = macos
+SHARED_LIB := $(BUILD_DIR)/lib$(PROJECT_NAME).dylib
+SHARED_FLAGS := -dynamiclib
 else
-    PLATFORM = linux
+SHARED_LIB := $(BUILD_DIR)/lib$(PROJECT_NAME).so
+SHARED_FLAGS := -shared -Wl,-soname,lib$(PROJECT_NAME).so
 endif
 
-# Compiler Configuration
-CC = gcc
-CFLAGS = -std=c11 -Wall -Wextra
-INCLUDES = -I$(INCLUDE_DIR)
-LIBS = -lpthread -lm
+.PHONY: all build test test-one check format format-check lint sanitize valgrind coverage \
+	clean help
 
-# Build Mode Configuration
-DEBUG ?= 0
-OPTIMIZE ?= 0
-ifeq ($(DEBUG), 1)
-    CFLAGS += -g3 -O0 -DDEBUG -fno-omit-frame-pointer
-    BUILD_TYPE = debug
-else ifeq ($(OPTIMIZE), 1)
-    CFLAGS += -O3 -DNDEBUG -fomit-frame-pointer -march=native
-    BUILD_TYPE = optimized
-else
-    CFLAGS += -O3 -DNDEBUG -fomit-frame-pointer
-    BUILD_TYPE = release
-endif
-
-# Sanitizer Support (for Linux CI)
-ifdef SANITIZER
-    ifeq ($(SANITIZER),address)
-        CFLAGS += -fsanitize=address -fno-omit-frame-pointer
-        LIBS += -fsanitize=address
-    else ifeq ($(SANITIZER),undefined)
-        CFLAGS += -fsanitize=undefined -fno-omit-frame-pointer
-        LIBS += -fsanitize=undefined
-    else ifeq ($(SANITIZER),thread)
-        CFLAGS += -fsanitize=thread -fno-omit-frame-pointer
-        LIBS += -fsanitize=thread
-    endif
-endif
-
-# Source Files
-SOURCES = $(wildcard $(SRC_DIR)/*.c)
-HEADERS = $(wildcard $(INCLUDE_DIR)/*.h)
-OBJECTS = $(SOURCES:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o)
-
-# Test Files
-TEST_SOURCES = $(wildcard $(TEST_DIR)/*.c)
-TEST_OBJECTS = $(TEST_SOURCES:$(TEST_DIR)/%.c=$(BUILD_DIR)/test_%.o)
-
-# Library Targets
-STATIC_LIB = $(BUILD_DIR)/lib$(PROJECT_NAME).a
-SHARED_LIB = $(BUILD_DIR)/lib$(PROJECT_NAME).so
-
-# Default target
-.PHONY: all
 all: build
 
-# Build targets
-.PHONY: build
-build: $(BUILD_DIR) $(STATIC_LIB) $(SHARED_LIB)
+build: $(STATIC_LIB) $(SHARED_LIB)
 
-# Create build directory
-$(BUILD_DIR):
-	@mkdir -p $(BUILD_DIR)
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(ALL_CFLAGS) -fPIC -c $< -o $@
 
-# Compile source files
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c $(HEADERS) | $(BUILD_DIR)
-	@echo "Compiling $< ($(BUILD_TYPE))"
-	@mkdir -p $(dir $@)
-	@$(CC) $(CFLAGS) $(INCLUDES) -fPIC -c $< -o $@
-
-# Create static library
 $(STATIC_LIB): $(OBJECTS)
-	@echo "Creating static library $@"
-	@ar rcs $@ $^
+	ar rcs $@ $^
 
-# Create shared library
 $(SHARED_LIB): $(OBJECTS)
-	@echo "Creating shared library $@"
-ifeq ($(PLATFORM),macos)
-	@$(CC) -shared $(LDFLAGS) -o $@ $^ $(LIBS)
-else
-	@$(CC) -shared -Wl,-soname,lib$(PROJECT_NAME).so.1 $(LDFLAGS) -o $@ $^ $(LIBS)
-endif
+	$(CC) $(SHARED_FLAGS) $(ALL_LDFLAGS) -o $@ $^ $(LIBS)
 
-# Test compilation
-$(BUILD_DIR)/test_%.o: $(TEST_DIR)/%.c $(HEADERS) | $(BUILD_DIR)
-	@echo "Compiling test $<"
-	@mkdir -p $(dir $@)
-	@$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+# Each tests/<name>.c becomes build/test_<name>, linked against the static
+# library so that its malloc and free replace the C library's.
+$(BUILD_DIR)/test_%: $(TEST_DIR)/%.c $(STATIC_LIB) $(HEADERS)
+	$(CC) $(ALL_CFLAGS) -o $@ $< $(STATIC_LIB) $(ALL_LDFLAGS) $(LIBS)
 
-# Test executables
-$(BUILD_DIR)/test_%: $(BUILD_DIR)/test_%.o $(STATIC_LIB)
-	@echo "Linking test executable $@"
-	@$(CC) $(LDFLAGS) -o $@ $< $(STATIC_LIB) $(LIBS)
+test: $(TEST_BINS)
+	@set -e; for t in $(TEST_BINS); do echo "== $$t"; ./$$t; done
 
-# Testing targets
-.PHONY: test
-test: test-unit
+# Run one test program: make test-one T=allocator
+test-one: $(BUILD_DIR)/test_$(T)
+	./$(BUILD_DIR)/test_$(T)
 
-.PHONY: test-unit
-test-unit: $(BUILD_DIR)/test_allocator
-	@echo "Running unit tests..."
-	@./$(BUILD_DIR)/test_allocator
+check: format-check lint test
 
-.PHONY: integration-test
-integration-test: test-unit
-	@echo "Running integration tests..."
-	@echo "Integration tests are currently the same as unit tests"
-	@./$(BUILD_DIR)/test_allocator
-
-# Memory analysis (skip valgrind on macOS as it's not well supported)
-.PHONY: valgrind
-valgrind: $(BUILD_DIR)/test_allocator
-ifeq ($(PLATFORM),macos)
-	@echo "Valgrind not well supported on macOS, skipping..."
-else
-	@echo "Running Valgrind memory check..."
-	@valgrind --tool=memcheck --leak-check=full \
-		--track-origins=yes --error-exitcode=1 \
-		./$(BUILD_DIR)/test_allocator
-endif
-
-# Code coverage (Linux only, requires gcc and lcov)
-.PHONY: coverage
-coverage:
-ifeq ($(PLATFORM),macos)
-	@echo "Coverage analysis not configured for macOS, skipping..."
-else
-	@echo "Building with coverage instrumentation..."
-	@$(MAKE) clean
-	@$(MAKE) build DEBUG=1 CFLAGS="$(CFLAGS) --coverage -fprofile-arcs -ftest-coverage"
-	@echo "Running tests with coverage..."
-	@./$(BUILD_DIR)/test_allocator || true
-	@echo "Generating coverage report..."
-	@mkdir -p coverage
-	@lcov --capture --directory $(BUILD_DIR) --output-file coverage/coverage.info --no-external
-	@genhtml coverage/coverage.info --output-directory coverage/html
-	@echo "Coverage report generated in coverage/html/index.html"
-endif
-
-# Code quality
-.PHONY: format
 format:
-	@echo "Formatting code with clang-format..."
-	@clang-format -i $(SOURCES) $(HEADERS) $(TEST_SOURCES)
+	clang-format -i $(FORMAT_FILES)
 
-.PHONY: format-check
 format-check:
-	@echo "Checking code formatting..."
-	@if command -v clang-format >/dev/null 2>&1; then \
-		for file in $(SOURCES) $(HEADERS) $(TEST_SOURCES); do \
-			if [ -f "$$file" ]; then \
-				if ! clang-format "$$file" | diff -q "$$file" - >/dev/null 2>&1; then \
-					echo "[ERROR] $$file is not properly formatted"; \
-					echo "Run 'make format' to fix formatting issues"; \
-					exit 1; \
-				fi; \
-			fi; \
-		done; \
-		echo "[OK] All files are properly formatted"; \
-	else \
-		echo "[WARN] clang-format not found, skipping format check"; \
-	fi
+	clang-format --dry-run --Werror $(FORMAT_FILES)
 
-.PHONY: lint
 lint:
-	@echo "Running static analysis..."
-	@if command -v clang-tidy >/dev/null 2>&1; then \
-		echo "Running clang-tidy..."; \
-		clang-tidy $(SOURCES) \
-			--checks=-*,clang-diagnostic-*,bugprone-*,performance-*,portability-* \
-			--warnings-as-errors= \
-			-- $(CFLAGS) $(INCLUDES) -std=c11 -Wno-error || true; \
-	fi
-	@if command -v cppcheck >/dev/null 2>&1; then \
-		echo "Running cppcheck..."; \
-		cppcheck --enable=warning --std=c11 $(INCLUDES) $(SRC_DIR) || true; \
-	fi
+	cppcheck --enable=warning,performance,portability --error-exitcode=1 --inline-suppr \
+		--suppress=missingIncludeSystem -D_DEFAULT_SOURCE -I$(INCLUDE_DIR) $(SRC_DIR) $(TEST_DIR)
 
-# Installation
-.PHONY: install
-install: $(STATIC_LIB) $(SHARED_LIB)
-	@echo "Installing allocator library..."
-	@sudo cp $(STATIC_LIB) /usr/local/lib/
-	@sudo cp $(SHARED_LIB) /usr/local/lib/
-	@sudo cp $(INCLUDE_DIR)/*.h /usr/local/include/
-ifeq ($(PLATFORM),linux)
-	@sudo ldconfig
-endif
-	@echo "Installation completed"
+sanitize:
+	$(MAKE) clean
+	$(MAKE) SANITIZE=1 test
 
-.PHONY: uninstall
-uninstall:
-	@echo "Uninstalling allocator library..."
-	@sudo rm -f /usr/local/lib/lib$(PROJECT_NAME).*
-	@sudo rm -f /usr/local/include/allocator.h
-ifeq ($(PLATFORM),linux)
-	@sudo ldconfig
-endif
-	@echo "Uninstallation completed"
+# Valgrind does not replace this allocator (it is linked into the test binary),
+# so it reports uninitialized reads and invalid accesses, not heap block errors.
+valgrind: $(TEST_BINS)
+	@set -e; for t in $(TEST_BINS); do \
+		valgrind --error-exitcode=1 --track-origins=yes -q ./$$t; \
+	done
 
-# Cleanup
-.PHONY: clean
+coverage:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="-O0 -g --coverage" LDFLAGS="--coverage" test
+	gcov -o $(BUILD_DIR) $(SOURCES)
+
 clean:
-	@echo "Cleaning build artifacts..."
-	@rm -rf $(BUILD_DIR)
-	@echo "Clean completed"
+	rm -rf $(BUILD_DIR) *.gcov
 
-# Comprehensive check
-.PHONY: check
-check: clean build test
-	@echo "All checks passed successfully!"
-
-# Help system
-.PHONY: help
 help:
-	@echo "Memory Allocator Build System"
-	@echo "============================="
-	@echo ""
-	@echo "Build Targets:"
-	@echo "  build          - Build static and shared libraries"
-	@echo "  test           - Run all tests"
-	@echo "  clean          - Remove build artifacts"
-	@echo "  check          - Full build and test cycle"
-	@echo ""
-	@echo "Options:"
-	@echo "  DEBUG=1        - Enable debug build"
-	@echo ""
-	@echo "Examples:"
-	@echo "  make build DEBUG=1    - Debug build"
-	@echo "  make test             - Run tests"
-	@echo "  make check            - Full verification"
-
-# Debug target
-.PHONY: debug
-debug: DEBUG=1
-debug: $(BUILD_DIR)/test_allocator
-	@echo "Starting debugger..."
-ifeq ($(PLATFORM),macos)
-	@lldb ./$(BUILD_DIR)/test_allocator
-else
-	@gdb ./$(BUILD_DIR)/test_allocator
-endif
-
-.PHONY: print-vars
-print-vars:
-	@echo "CC=$(CC)"
-	@echo "CFLAGS=$(CFLAGS)"
-	@echo "BUILD_TYPE=$(BUILD_TYPE)"
-	@echo "SOURCES=$(SOURCES)"
-	@echo "OBJECTS=$(OBJECTS)"
-	@echo "TEST_SOURCES=$(TEST_SOURCES)"
-	@echo "PLATFORM=$(PLATFORM)"
+	@echo "build             Build static and shared libraries in build/"
+	@echo "test              Build and run every tests/*.c program"
+	@echo "test-one T=name   Run build/test_<name> only"
+	@echo "check             format-check + lint + test"
+	@echo "sanitize          Run tests under UBSan"
+	@echo "valgrind          Run tests under valgrind"
+	@echo "coverage          Build with --coverage, run tests, write .gcov files"
+	@echo "DEBUG=1           Build with -O0 -g3"
